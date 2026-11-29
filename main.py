@@ -3175,8 +3175,13 @@ async def process_promo_code_input(message: Message, state: FSMContext):
         )
         return
 
-    # Определяем процент скидки по промокоду (BLOODYEAR = 30%, для прочих кодов — 10% по умолчанию)
-    discount_pct = 30 if code_upper == "BLOODYEAR" else 10
+    # Определяем процент скидки по промокоду (BLOODYEAR = 30%, START = 20%, для прочих кодов — 10% по умолчанию)
+    if code_upper == "BLOODYEAR":
+        discount_pct = 30
+    elif code_upper == "START":
+        discount_pct = 20
+    else:
+        discount_pct = 10
 
     data, country, curr_code, curr_symbol, current_price, service_name = (
         await get_payment_context(user_id, state)
@@ -4361,8 +4366,11 @@ async def scheduled_broadcast(bot: Bot):
                     ]
                     text = (
                         "✨ <b>Специальное предложение</b>\n\n"
-                        "Действует персональная скидка <b>20%</b> до"
-                        f" <b>{target_date.day} {months_ru[target_date.month]}</b>.\n\n"
+                        "Действует персональная скидка <b>-20%</b> до"
+                        f" <b>{target_date.day} {months_ru[target_date.month]}</b>.\n"
+                        "Твой персональный промокод: <code>START</code>\n\n"
+                        "Используй промокод на этапе оплаты — укажи его в разделе"
+                        " «Промокод» при оформлении заказа.\n\n"
                         "Ждем вас в боте 👇"
                     )
                     keyboard = InlineKeyboardMarkup(
@@ -6219,3 +6227,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+```[cite: 1]
