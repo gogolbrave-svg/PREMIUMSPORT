@@ -5474,12 +5474,12 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
     disc_pct = int(data.get("promo_discount_pct", 0) or 0)
     has_disc = disc_pct > 0 and float(orig_price) > float(total_price or 0)
 
-    card = get_next_card(country)
+card = get_next_card(country)
     if not card:
         text = (
             "❌ <b>Реквизиты временно недоступны</b>\n\n"
             f"В данный момент реквизиты для страны <b>{country}</b> недоступны."
-            " Воспользуйтесь CryptoBot или криптовалютой 👇"
+            " Воспользуйтесь CryptoBot, криптовалютой или оплатой звёздами 👇"
         )
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -5494,6 +5494,13 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
                     InlineKeyboardButton(
                         text="🪙 Криптовалюта",
                         callback_data="crypto_expert",
+                        style="primary",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="⭐️ Telegram Stars",
+                        callback_data="pay_stars",
                         style="primary",
                     )
                 ],
