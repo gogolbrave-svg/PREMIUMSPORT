@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import logging
+import math
 import os
 import random
 import re
@@ -13,9 +14,11 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LabeledPrice,
     Message,
     FSInputFile,
     InputMediaPhoto,
+    PreCheckoutQuery,
 )
 from aiohttp import ClientSession, web
 import asyncpg
@@ -37,6 +40,17 @@ ADMIN_ID = int(admin_env) if admin_env.isdigit() else None
 
 manager_env = (os.getenv("MANAGER_ID") or "").strip()
 MANAGER_ID = int(manager_env) if manager_env.isdigit() else None
+
+# Стоимость 1 Telegram Star при выводе в USD (привязка к итоговой сумме вывода)
+STAR_WITHDRAWAL_RATE_USD = float(os.getenv("STAR_WITHDRAWAL_RATE_USD", "0.013"))
+
+
+def calc_stars_for_withdrawal_usd(amount_usd: float | int) -> int:
+    val = float(amount_usd or 0)
+    if val <= 0:
+        return 1
+    rate = STAR_WITHDRAWAL_RATE_USD if STAR_WITHDRAWAL_RATE_USD > 0 else 0.013
+    return max(1, math.ceil(val / rate))
 
 
 def is_admin(user_id: int | None) -> bool:
@@ -1671,6 +1685,13 @@ def build_payment_keyboard(country: str, back_callback: str = "go_to_payment") -
                     text="🪙 Криптовалюта",
                     callback_data="crypto_expert",
                     style="danger",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⭐️ Telegram Stars",
+                    callback_data="pay_stars",
+                    style="primary",
                 )
             ],
             [
@@ -5225,6 +5246,13 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
                 ],
                 [
                     InlineKeyboardButton(
+                        text="⭐️ Telegram Stars",
+                        callback_data="pay_stars",
+                        style="primary",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
                         text="🎟 Промокод",
                         callback_data="promo_code_entry",
                         style="primary",
@@ -5269,6 +5297,154 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
         keyboard = build_payment_keyboard(country, back_callback="order_back_step")
 
     await render_step(callback, state, "payment.jpg", payment_text, keyboard)
+
+
+# === ОПЛАТА TELEGRAM STARS (XTR) — БЕЗ ЛИМИТА ПО СУММЕ, ПРИВЯЗКА К ВЫВОДУ ===
+@router.callback_query(F.data == "pay_stars")
+async def process_pay_stars(callback: CallbackQuery, state: FSMContext):
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    user_id = callback.from_user.id
+    _reset_payment_step_tracking(user_id, leave_step=True)
+    _track_user_step(user_id, "payment_method", callback.from_user.username)
+    await state.update_data(payment_method="stars")
+
+    data, country, _, _, total_price, service_name = await get_payment_context(
+        user_id, state
+    )
+    amount_usd = float(total_price) if float(total_price) > 0 else 100.0
+    stars_amount = calc_stars_for_withdrawal_usd(amount_usd)
+
+    payload_str = f"order_stars:{user_id}:{_format_num(amount_usd)}:{stars_amount}"
+    await state.update_data(
+        stars_payload=payload_str,
+        stars_amount=stars_amount,
+        stars_usd_amount=amount_usd,
+    )
+
+    try:
+        await callback.bot.send_invoice(
+            chat_id=user_id,
+            title=f"Оплата заказа: {service_name}"[:32],
+            description=(
+                f"Услуга: {service_name} | Страна: {country} | "
+                f"К выводу: {_format_num(amount_usd)}$ ({stars_amount} ⭐️)"
+            )[:255],
+            payload=payload_str,
+            provider_token="",
+            currency="XTR",
+            prices=[
+                LabeledPrice(
+                    label=f"{service_name} ({_format_num(amount_usd)}$)"[:128],
+                    amount=stars_amount,
+                )
+            ],
+        )
+    except Exception as e:
+        logger.error(f"Ошибка создания счёта Telegram Stars для {user_id}: {e}")
+        await callback.message.answer(
+            "❌ Не удалось создать счёт в Telegram Stars. Попробуйте другой способ оплаты.",
+            parse_mode="HTML",
+        )
+
+
+@router.pre_checkout_query()
+async def process_pre_checkout_query(pre_checkout_query: PreCheckoutQuery):
+    if pre_checkout_query.from_user.id in BANNED_USERS:
+        await pre_checkout_query.answer(ok=False, error_message="Доступ ограничен.")
+        return
+    await pre_checkout_query.answer(ok=True)
+
+
+@router.message(F.successful_payment)
+async def process_successful_payment(message: Message, state: FSMContext):
+    sp = message.successful_payment
+    if sp.currency != "XTR":
+        return
+
+    user = message.from_user
+    user_id = user.id
+    _reset_payment_step_tracking(user_id, leave_step=True)
+    _cancel_abandoned_reminder(user_id)
+    _clear_back_after_service_flags(user_id)
+    PROBLEM_USERS.pop(user_id, None)
+
+    data, country, _, _, total_price, service_desc = await get_payment_context(
+        user_id, state
+    )
+    paid_usd = (
+        float(total_price)
+        if float(total_price) > 0
+        else float(data.get("stars_usd_amount") or round(sp.total_amount * STAR_WITHDRAWAL_RATE_USD, 2))
+    )
+    _track_user_step(user_id, "paid", user.username, service_name=service_desc)
+
+    if user_id not in USER_ORDERS:
+        USER_ORDERS[user_id] = []
+
+    order_idx = len(USER_ORDERS[user_id])
+    USER_ORDERS[user_id].append({
+        "service_name": service_desc,
+        "total_price": paid_usd,
+        "status": f"✅ Оплачено через Telegram Stars ({sp.total_amount} ⭐️)",
+    })
+    queue_db((
+        "order_add",
+        user_id,
+        service_desc,
+        paid_usd,
+        f"✅ Оплачено через Telegram Stars ({sp.total_amount} ⭐️)",
+    ))
+    USER_BILLS.pop(user_id, None)
+    queue_db(("bill_delete", user_id))
+
+    order_details = _build_order_details_text(
+        data, country, service_desc, paid_usd
+    )
+    user_tag = f"@{user.username}" if user.username else "без @username"
+    staff_text = (
+        f"⭐️ Успешная оплата Telegram Stars ({sp.total_amount} ⭐️) от {user_tag} (ID:"
+        f" <code>{user.id}</code>){order_details}"
+    )
+    target_photos = data.get("photos") or []
+    order_kb = _build_paid_order_keyboard(user.id, order_index=order_idx, in_work=False)
+
+    for staff_id in get_staff_recipients():
+        try:
+            await message.bot.send_message(
+                chat_id=staff_id,
+                text=staff_text,
+                reply_markup=order_kb,
+                parse_mode="HTML",
+            )
+            for p_id in target_photos:
+                await message.bot.send_photo(
+                    chat_id=staff_id,
+                    photo=p_id,
+                    caption=(
+                        f"📸 Фото цели по заказу Stars от {user_tag} (ID:"
+                        f" <code>{user.id}</code>)"
+                    ),
+                    parse_mode="HTML",
+                )
+        except Exception:
+            pass
+
+    text = (
+        f"✅ <b>Оплата ({sp.total_amount} ⭐️) подтверждена!</b>\n\n"
+        "Ваша заявка принята в работу."
+    )
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="🏠 На главную", callback_data="back_home", style="danger"
+            )
+        ]]
+    )
+    await render_step(message, state, "main.jpg", text, keyboard)
+    await state.clear()
 
 
 @router.callback_query(F.data == "pay_card_option")
