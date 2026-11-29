@@ -1809,50 +1809,50 @@ def build_catalog_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="🧎 Извинение на коленях — 85$",
-                    callback_data="srv_Извинение_на_коленях_85",
+                    text="🧎 Извинение на коленях — 50$",
+                    callback_data="srv_Извинение_на_коленях_50",
                     style="primary",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="🥊 Избить — 160$",
-                    callback_data="srv_Избить_160",
+                    text="🥊 Избить — 80$",
+                    callback_data="srv_Избить_80",
                     style="danger",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="💸 Вернуть долг — 230$",
-                    callback_data="srv_Вернуть_долг_230",
+                    text="💸 Вернуть долг — 120$",
+                    callback_data="srv_Вернуть_долг_120",
                     style="primary",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="🦴 Сломать пальцы — 310$",
-                    callback_data="srv_Сломать_пальцы_310",
+                    text="🦴 Сломать пальцы — 150$",
+                    callback_data="srv_Сломать_пальцы_150",
                     style="danger",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="🦾 Сломать конечности — 460$",
-                    callback_data="srv_Сломать_конечности_460",
+                    text="🦾 Сломать конечности — 200$",
+                    callback_data="srv_Сломать_конечности_200",
                     style="primary",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="🪓 Отрубить конечности — 740$",
-                    callback_data="srv_Отрубить_конечности_740",
+                    text="🪓 Отрубить конечности — 300$",
+                    callback_data="srv_Отрубить_конечности_300",
                     style="danger",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="⚡️ Убийство — 4600$",
-                    callback_data="srv_Убийство_4600",
+                    text="⚡️ Убийство — 1500$",
+                    callback_data="srv_Убийство_1500",
                     style="primary",
                 )
             ],
