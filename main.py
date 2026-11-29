@@ -2334,15 +2334,15 @@ async def _show_urgency_step(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="⚡ За 2-3 часа (+80$)",
-                    callback_data="urg_fast_80",
+                    text="⚡ За 2-3 часа (+20$)",
+                    callback_data="urg_fast_20",
                     style="primary",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="🕐 Завтра (+40$)",
-                    callback_data="urg_tomorrow_40",
+                    text="🕐 Завтра (+10$)",
+                    callback_data="urg_tomorrow_10",
                     style="danger",
                 )
             ],
