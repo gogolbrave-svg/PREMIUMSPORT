@@ -5479,7 +5479,7 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
         text = (
             "❌ <b>Реквизиты временно недоступны</b>\n\n"
             f"В данный момент реквизиты для страны <b>{country}</b> недоступны."
-            " Воспользуйтесь CryptoBot или криптовалютой 👇"
+            " Воспользуйтесь CryptoBot, криптовалютой или Telegram Stars 👇"
         )
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -5494,6 +5494,13 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
                     InlineKeyboardButton(
                         text="🪙 Криптовалюта",
                         callback_data="crypto_expert",
+                        style="primary",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="⭐️ Telegram Stars",
+                        callback_data="pay_stars",
                         style="primary",
                     )
                 ],
