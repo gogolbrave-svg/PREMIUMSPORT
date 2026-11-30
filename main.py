@@ -762,7 +762,7 @@ async def _issue_bill_to_client(
         f"{sum_line}"
     )
 
-    remind_at = datetime.datetime.now() + datetime.timedelta(minutes=30)
+    remind_at = datetime.datetime.now() + datetime.timedelta(minutes=20)
     queue_db(("abandoned_set", target_user_id, remind_at))
     _schedule_abandoned_reminder(bot, target_user_id, remind_at)
 
@@ -4444,8 +4444,8 @@ async def delayed_abandoned_cart_reminder(
             return
 
         reminder_text = (
-            "👋 <b>Завершить заказ со скидкой -20%?</b>\n\nВы остановились на"
-            " этапе оплаты. Возвращайтесь к оформлению 👇"
+            "👋 <b>Завершите оформление заказа!</b>\n\nВы остановились на"
+            " этапе оплаты. Возвращайтесь к заказу 👇"
         )
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -5209,7 +5209,7 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
 
     _enter_payment_method_step(callback.bot, user_id)
 
-    remind_at = datetime.datetime.now() + datetime.timedelta(minutes=30)
+    remind_at = datetime.datetime.now() + datetime.timedelta(minutes=20)
     queue_db(("abandoned_set", user_id, remind_at))
     _schedule_abandoned_reminder(callback.bot, user_id, remind_at)
 
