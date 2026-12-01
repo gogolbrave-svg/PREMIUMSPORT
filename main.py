@@ -5464,13 +5464,13 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
 
     if has_disc:
         amount_line = (
-            f"💵 <b>Сумма к оплате: {exact_local_str}</b> "
+            f" <b>Сумма к оплате: {exact_local_str}</b> "
             f"(<s>{_format_num(orig_price)}$</s> → <b>{_format_num(total_price)}$</b> "
             f"<b>-{disc_pct}%</b>)"
         )
     else:
         amount_line = (
-            f"💵 <b>Сумма к оплате: {exact_local_str}</b>"
+            f" <b>Сумма к оплате: {exact_local_str}</b>"
         )
 
     if country == "Беларусь":
