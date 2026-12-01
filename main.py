@@ -5546,7 +5546,7 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
         stage_key="card",
         text=text,
         reply_markup=keyboard,
-        banner_name="payment.jpg",
+        banner_name="money.jpg",
         service_name=service_name,
     )
 
@@ -5644,7 +5644,7 @@ async def process_pay_cryptobot(callback: CallbackQuery, state: FSMContext):
         stage_key="cryptobot",
         text=text,
         reply_markup=keyboard,
-        banner_name="payment.jpg",
+        banner_name="money.jpg",
         service_name=service_name,
     )
 
@@ -5781,7 +5781,7 @@ async def ask_for_receipt(callback: CallbackQuery, state: FSMContext):
             "🧾 Отправьте фото чека или документ квитанции об оплате следующим"
             " сообщением:"
         )
-    await render_step(callback, state, "payment.jpg", text, keyboard)
+    await render_step(callback, state, "check.jpg", text, keyboard)
 
 
 @router.message(OrderForm.receipt, F.photo)
