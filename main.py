@@ -2124,7 +2124,7 @@ async def show_main_menu(event: Message | CallbackQuery, state: FSMContext):
             ],
             [
                 InlineKeyboardButton(
-                    text="📦 Мои заказы",
+                    text="📋 Мои заказы",
                     callback_data="my_orders",
                     style="primary",
                 ),
