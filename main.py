@@ -4574,11 +4574,11 @@ async def cmd_my_orders_msg(message: Message, state: FSMContext):
     orders = _get_client_paid_orders(user_id)
     if not orders:
         text = (
-            "📦 <b>Мои заказы</b>\n\nУ вас пока нет оплаченных или оформленных"
+            "📋 <b>Мои заказы</b>\n\nУ вас пока нет оплаченных или оформленных"
             " заказов."
         )
     else:
-        text = "📦 <b>История ваших заказов:</b>\n\n"
+        text = "📋 <b>История ваших заказов:</b>\n\n"
         for idx, ord_data in enumerate(orders, 1):
             price_str = (
                 f"{_format_num(ord_data['total_price'])}$"
