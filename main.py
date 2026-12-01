@@ -5,6 +5,7 @@ import math
 import os
 import random
 import re
+import time
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
@@ -20,7 +21,7 @@ from aiogram.types import (
     InputMediaPhoto,
     PreCheckoutQuery,
 )
-from aiohttp import ClientSession, web
+from aiohttp import ClientSession, ClientTimeout, web
 import asyncpg
 from dotenv import load_dotenv
 
@@ -116,7 +117,8 @@ CARD_POINTERS = {}
 CRYPTO_DETAILS = {}
 CRYPTO_POINTERS = {}
 BANNED_USERS = set()
-BANNER_CACHE = {}  # Кэш file_id баннеров для мгновенной загрузки
+BANNER_CACHE = {}      # Кэш file_id баннеров для мгновенной загрузки
+BANNER_FILES_MAP = {}  # Кэш путей файлов из директории banners/
 
 # Промокоды: одноразовое применение на первый заказ, ручное одобрение стафом
 USED_PROMO_USERS = set()         # user_id, которым уже подтверждён и применён промокод
@@ -138,8 +140,31 @@ BACK_AFTER_SERVICE_NOTIFIED = set()  # (user_id, service_name) — чтобы н
 DB_POOL = None
 DB_WRITE_QUEUE = None
 BOT_INSTANCE: Bot | None = None
+HTTP_SESSION: ClientSession | None = None
+_EXCHANGE_RATE_CACHE: dict[str, tuple[float, float]] = {}  # currency -> (rate, monotonic_ts)
+_EXCHANGE_CACHE_TTL = 120.0
 
 router = Router()
+
+
+async def get_http_session() -> ClientSession:
+    global HTTP_SESSION
+    if HTTP_SESSION is None or HTTP_SESSION.closed:
+        HTTP_SESSION = ClientSession(
+            timeout=ClientTimeout(total=3.0, connect=1.2)
+        )
+    return HTTP_SESSION
+
+
+def init_banners_map():
+    BANNER_FILES_MAP.clear()
+    if os.path.exists("banners"):
+        for filename in os.listdir("banners"):
+            full_path = os.path.join("banners", filename)
+            if os.path.isfile(full_path):
+                name_without_ext = os.path.splitext(filename)[0].lower()
+                BANNER_FILES_MAP[name_without_ext] = full_path
+
 
 STEP_LABELS = {
     "catalog": "1. Каталог услуг",
@@ -226,6 +251,11 @@ def _format_num(val: float | int) -> str:
     if num.is_integer():
         return str(int(num))
     return f"{round(num, 2):.2f}".rstrip("0").rstrip(".")
+
+
+def _format_exact_local(amount: float | int, symbol: str) -> str:
+    val = round(float(amount or 0))
+    return f"{val:,} {symbol}"
 
 
 def _apply_discount_once(base_price: float | int, discount_pct: int) -> float | int:
@@ -609,7 +639,7 @@ async def _deliver_send_message_to_client(
         return True, ""
     except Exception as first_err:
         logger.warning(f"Повторная попытка отправки клиенту {target_user_id} после ошибки: {first_err}")
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(0.05)
         try:
             await bot.send_message(
                 chat_id=target_user_id,
@@ -656,6 +686,7 @@ async def _issue_bill_to_client(
     )
     rate = await get_exchange_rate(curr_info["code"])
     local_amount = round(float(effective_price) * rate)
+    exact_local_str = _format_exact_local(local_amount, curr_info["symbol"])
 
     USER_BILLS[target_user_id] = {
         "service_name": service_name,
@@ -679,13 +710,14 @@ async def _issue_bill_to_client(
 
     if discount_pct > 0:
         sum_line = (
-            f"Сумма: <s>{_format_num(original_price)}$</s> → <b>{amount_str}$</b> "
-            f"<b>(-{discount_pct}%)</b> <i>(≈ {local_amount:,} {curr_info['symbol']})</i>"
+            f"<b>Сумма к оплате: {exact_local_str}</b> "
+            f"(<s>{_format_num(original_price)}$</s> → <b>{amount_str}$</b> "
+            f"<b>-{discount_pct}%</b>)"
         )
     else:
         sum_line = (
-            f"Сумма: <b>{amount_str}$</b> <i>(≈ {local_amount:,}"
-            f" {curr_info['symbol']})</i>"
+            f"<b>Сумма к оплате: {exact_local_str}</b> "
+            f"(<b>{amount_str}$</b>)"
         )
 
     bill_text = (
@@ -735,7 +767,7 @@ async def _issue_bill_to_client(
             break
         except Exception as e:
             last_err = str(e)
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.05)
 
     if sent_bill is not None:
         USER_BILLS[target_user_id]["bill_msg_id"] = sent_bill.message_id
@@ -744,7 +776,7 @@ async def _issue_bill_to_client(
             await caller_state.update_data(bot_msg_id=sent_bill.message_id)
         _arm_dialog_timer(bot, target_user_id, staff_id=caller_id)
         return True, (
-            f"✅ Счет на <b>{service_name}</b> (<b>{amount_str}$</b>) отправлен"
+            f"✅ Счет на <b>{service_name}</b> (<b>{amount_str}$</b> / <b>{exact_local_str}</b>) отправлен"
             f" пользователю <code>{target_user_id}</code> (страна:"
             f" <b>{country}</b>, валюта: <b>{curr_info['symbol']}</b>)."
         )
@@ -793,7 +825,7 @@ def _build_staff_action_guide(mode: str, target_user_id: int) -> str:
             f"🧾 <b>Выставление счета клиенту (ID: <code>{target_user_id}</code>)</b>\n\n"
             "<b>Как заполнить:</b> отправьте одним сообщением <code>&lt;услуга&gt; &lt;сумма$&gt;</code>\n"
             "• Пример: <code>особый заказ 220$</code> или <code>Избить 160$</code>\n"
-            "• Валюта страны клиента и примерный курс подставятся автоматически.\n"
+            "• Валюта страны клиента и точная сумма подставятся автоматически.\n"
             "• Для отмены нажмите кнопку <b>«Отмена»</b> ниже.\n\n"
             "<i>Шпаргалка ручных команд:</i>\n"
             f"• Счет: <code>/bill {target_user_id} особый заказ 220$</code>\n"
@@ -1042,6 +1074,7 @@ async def _send_staff_ticket_menu(
 # === POSTGRESQL СЛОЙ ===
 async def init_db():
     global DB_POOL, DB_WRITE_QUEUE
+    init_banners_map()
     if not DATABASE_URL:
         logger.warning(
             "⚠️ DATABASE_URL не задан — бот работает только в оперативной памяти."
@@ -1583,26 +1616,38 @@ def get_next_crypto(net_key: str):
     return chosen_address
 
 
-# === ФУНКЦИЯ ПОЛУЧЕНИЯ КУРСОВ ВАЛЮТ ===
+# === ФУНКЦИЯ ПОЛУЧЕНИЯ КУРСОВ ВАЛЮТ (С БЫСТРЫМ КЭШЕМ) ===
 async def get_exchange_rate(target_currency: str) -> float:
-    url = "https://open.er-api.com/v6/latest/USD"
-    try:
-        async with ClientSession() as session:
-            async with session.get(url, timeout=2) as response:
-                if response.status == 200:
-                    data = await response.json()
-                    rates = data.get("rates", {})
-                    if target_currency in rates:
-                        return float(rates[target_currency])
-    except Exception as e:
-        logger.warning(f"Не удалось получить курс для {target_currency}: {e}")
-
     fallback_rates = {
         "RUB": 95.0,
         "KZT": 480.0,
         "UAH": 41.5,
     }
-    return fallback_rates.get(target_currency, 1.0)
+    if target_currency == "USD":
+        return 1.0
+
+    now_mono = time.monotonic()
+    cached = _EXCHANGE_RATE_CACHE.get(target_currency)
+    if cached and (now_mono - cached[1]) < _EXCHANGE_CACHE_TTL:
+        return cached[0]
+
+    url = "https://open.er-api.com/v6/latest/USD"
+    try:
+        session = await get_http_session()
+        async with session.get(url, timeout=ClientTimeout(total=1.2, connect=0.8)) as response:
+            if response.status == 200:
+                data = await response.json()
+                rates = data.get("rates", {})
+                if target_currency in rates:
+                    val = float(rates[target_currency])
+                    _EXCHANGE_RATE_CACHE[target_currency] = (val, now_mono)
+                    return val
+    except Exception as e:
+        logger.debug(f"Кратковременный fallback курса для {target_currency}: {e}")
+
+    rate_val = fallback_rates.get(target_currency, 1.0)
+    _EXCHANGE_RATE_CACHE[target_currency] = (rate_val, now_mono - _EXCHANGE_CACHE_TTL + 15.0)
+    return rate_val
 
 
 def build_payment_keyboard(
@@ -1851,12 +1896,12 @@ def get_reputation_stats():
 
 # === ВСПОМОГАТЕЛЬНАЯ ФУНКЦИЯ ПОИСКА БАННЕРА ===
 def get_banner_path(banner_name: str):
-    base_name = os.path.splitext(banner_name)[0]
-    if os.path.exists("banners"):
-        for filename in os.listdir("banners"):
-            name_without_ext = os.path.splitext(filename)[0]
-            if name_without_ext.lower() == base_name.lower():
-                return os.path.join("banners", filename)
+    base_name = os.path.splitext(banner_name)[0].lower()
+    if not BANNER_FILES_MAP and os.path.exists("banners"):
+        init_banners_map()
+    path = BANNER_FILES_MAP.get(base_name)
+    if path and os.path.exists(path):
+        return path
     return None
 
 
@@ -1887,7 +1932,7 @@ async def render_step(
 
     if banner_name in BANNER_CACHE:
         photo_source = BANNER_CACHE[banner_name]
-    elif banner_path and os.path.exists(banner_path):
+    elif banner_path:
         photo_source = FSInputFile(banner_path)
 
     if isinstance(event, CallbackQuery):
@@ -1912,7 +1957,7 @@ async def render_step(
                     )
 
                 if (
-                    not banner_name in BANNER_CACHE
+                    banner_name not in BANNER_CACHE
                     and hasattr(sent_msg, "photo")
                     and sent_msg.photo
                 ):
@@ -1929,7 +1974,7 @@ async def render_step(
                     reply_markup=reply_markup,
                     parse_mode="HTML",
                 )
-                if not banner_name in BANNER_CACHE and new_msg.photo:
+                if banner_name not in BANNER_CACHE and new_msg.photo:
                     BANNER_CACHE[banner_name] = new_msg.photo[-1].file_id
                 await state.update_data(bot_msg_id=new_msg.message_id)
                 return
@@ -1967,7 +2012,7 @@ async def render_step(
                         reply_markup=reply_markup,
                     )
                     if (
-                        not banner_name in BANNER_CACHE
+                        banner_name not in BANNER_CACHE
                         and hasattr(sent_msg, "photo")
                         and sent_msg.photo
                     ):
@@ -1992,7 +2037,7 @@ async def render_step(
                 reply_markup=reply_markup,
                 parse_mode="HTML",
             )
-            if not banner_name in BANNER_CACHE and new_msg.photo:
+            if banner_name not in BANNER_CACHE and new_msg.photo:
                 BANNER_CACHE[banner_name] = new_msg.photo[-1].file_id
         else:
             new_msg = await bot.send_message(
@@ -2392,16 +2437,18 @@ async def _show_summary_step(
 
     rate = await get_exchange_rate(data.get("curr_code", "USD"))
     local_amount = round(float(total_price) * rate) if float(total_price) > 0 else 0
+    exact_local_str = _format_exact_local(local_amount, data.get("curr_symbol", ""))
 
     if float(raw_total_price) > 0 and discount_pct > 0:
         price_display = (
-            f"<s>{_format_num(raw_total_price)}$</s> → <b>{_format_num(total_price)}$</b> "
-            f"<b>(-{discount_pct}%)</b> <i>(≈ {local_amount:,} {data.get('curr_symbol')})</i>"
+            f"<b>{exact_local_str}</b> "
+            f"(<s>{_format_num(raw_total_price)}$</s> → <b>{_format_num(total_price)}$</b> "
+            f"<b>-{discount_pct}%</b>)"
         )
     elif float(total_price) > 0:
         price_display = (
-            f"<b>{_format_num(total_price)}$</b> <i>(≈ {local_amount:,}"
-            f" {data.get('curr_symbol')})</i>"
+            f"<b>{exact_local_str}</b> "
+            f"(<b>{_format_num(total_price)}$</b>)"
         )
     else:
         price_display = "<b>Рассчитывается менеджером</b>"
@@ -2976,7 +3023,7 @@ async def _send_promo_return_notice(bot: Bot, user_id: int, text: str):
             reply_markup=kb,
             parse_mode="HTML",
         )
-    elif banner_path and os.path.exists(banner_path):
+    elif banner_path:
         sent = await bot.send_photo(
             chat_id=user_id,
             photo=FSInputFile(banner_path),
@@ -4020,7 +4067,9 @@ async def cmd_clear_cache(message: Message):
     if not is_admin(message.from_user.id):
         return
     BANNER_CACHE.clear()
-    await message.reply("✅ Кеш баннеров успешно очищен.")
+    _EXCHANGE_RATE_CACHE.clear()
+    init_banners_map()
+    await message.reply("✅ Кеш баннеров, курсов и путей успешно очищен.")
 
 
 @router.message(Command("add"))
@@ -4214,15 +4263,15 @@ async def create_cryptobot_invoice(amount_usd: float, description: str):
         "payload": "order_payment",
     }
     try:
-        async with ClientSession() as session:
-            async with session.post(
-                url, json=payload, headers=headers, timeout=10
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if data.get("ok"):
-                        res = data["result"]
-                        return res["pay_url"], res["invoice_id"]
+        session = await get_http_session()
+        async with session.post(
+            url, json=payload, headers=headers, timeout=ClientTimeout(total=4.0, connect=1.5)
+        ) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                if data.get("ok"):
+                    res = data["result"]
+                    return res["pay_url"], res["invoice_id"]
     except Exception as e:
         logger.error(f"Ошибка CryptoBot: {e}")
     return "", None
@@ -4235,16 +4284,16 @@ async def check_cryptobot_invoice_status(invoice_id: int) -> bool:
     headers = {"Crypto-Pay-API-Token": CRYPTO_BOT_TOKEN}
     params = {"invoice_ids": str(invoice_id)}
     try:
-        async with ClientSession() as session:
-            async with session.get(
-                url, params=params, headers=headers, timeout=10
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if data.get("ok"):
-                        items = data.get("result", {}).get("items", [])
-                        if items:
-                            return items[0].get("status") == "paid"
+        session = await get_http_session()
+        async with session.get(
+            url, params=params, headers=headers, timeout=ClientTimeout(total=4.0, connect=1.5)
+        ) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                if data.get("ok"):
+                    items = data.get("result", {}).get("items", [])
+                    if items:
+                        return items[0].get("status") == "paid"
     except Exception as e:
         logger.error(f"Ошибка проверки инвойса: {e}")
     return False
@@ -4318,7 +4367,7 @@ async def scheduled_broadcast(bot: Bot):
                             reply_markup=keyboard,
                             parse_mode="HTML",
                         )
-                    elif banner_path and os.path.exists(banner_path):
+                    elif banner_path:
                         photo = FSInputFile(banner_path)
                         sent = await bot.send_photo(
                             chat_id=user_id,
@@ -4393,7 +4442,7 @@ async def delayed_abandoned_cart_reminder(
                 reply_markup=keyboard,
                 parse_mode="HTML",
             )
-        elif banner_path and os.path.exists(banner_path):
+        elif banner_path:
             photo = FSInputFile(banner_path)
             sent = await bot.send_photo(
                 chat_id=user_id,
@@ -4422,6 +4471,32 @@ async def restore_abandoned_reminders(bot: Bot):
             queue_db(("abandoned_delete", user_id))
             continue
         _schedule_abandoned_reminder(bot, user_id, remind_at)
+
+
+async def warmup_banners(bot: Bot):
+    """Предпрогрев file_id для локальных баннеров на стаф-чате/админе."""
+    recipient = ADMIN_ID or MANAGER_ID
+    if not recipient or not BANNER_FILES_MAP:
+        return
+    for key, path in BANNER_FILES_MAP.items():
+        cache_key = f"{key}.jpg"
+        if cache_key in BANNER_CACHE or not os.path.exists(path):
+            continue
+        try:
+            sent = await bot.send_photo(
+                chat_id=recipient,
+                photo=FSInputFile(path),
+                caption=f"⚡️ Кэш баннера <code>{cache_key}</code>",
+                parse_mode="HTML",
+            )
+            if sent.photo:
+                BANNER_CACHE[cache_key] = sent.photo[-1].file_id
+            try:
+                await bot.delete_message(chat_id=recipient, message_id=sent.message_id)
+            except Exception:
+                pass
+        except Exception:
+            break
 
 
 # === ОБРАБОТЧИКИ КОМАНД ===
@@ -5127,6 +5202,7 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
 
     rate = await get_exchange_rate(curr_code)
     local_amount = round(float(total_price) * rate) if float(total_price) > 0 else 0
+    exact_local_str = _format_exact_local(local_amount, curr_symbol)
     orig_price = data.get("original_total_price") or total_price
     disc_pct = int(data.get("promo_discount_pct", 0) or 0)
     has_disc = disc_pct > 0 and float(orig_price) > float(total_price or 0)
@@ -5136,11 +5212,11 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
     if is_crypto_only:
         if has_disc:
             price_note = (
-                f"Сумма: <s>{_format_num(orig_price)} USDT</s> → "
-                f"<b>{_format_num(total_price)} USDT</b> <b>(-{disc_pct}%)</b>"
+                f"<b>Сумма к оплате: {_format_num(total_price)} USDT</b> "
+                f"(<s>{_format_num(orig_price)} USDT</s> <b>-{disc_pct}%</b>)"
             )
         else:
-            price_note = f"Сумма: <b>{_format_num(total_price)} USDT</b>"
+            price_note = f"<b>Сумма к оплате: {_format_num(total_price)} USDT</b>"
         payment_text = (
             "⏳ <b>Оплата заказа</b>\n"
             "👇 <b>Выберите способ оплаты ниже:</b>\n\n"
@@ -5191,14 +5267,14 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
         )
         if has_disc:
             sum_line = (
-                f"Сумма: <s>{_format_num(orig_price)}$</s> → "
-                f"<b>{_format_num(total_price)}$</b> <b>(-{disc_pct}%)</b> "
-                f"<i>(≈ {local_amount:,} {curr_symbol})</i>"
+                f"<b>Сумма к оплате: {exact_local_str}</b> "
+                f"(<s>{_format_num(orig_price)}$</s> → <b>{_format_num(total_price)}$</b> "
+                f"<b>-{disc_pct}%</b>)"
             )
         else:
             sum_line = (
-                f"Сумма: <b>{_format_num(total_price)}$</b> <i>(≈ {local_amount:,}"
-                f" {curr_symbol})</i>"
+                f"<b>Сумма к оплате: {exact_local_str}</b> "
+                f"(<b>{_format_num(total_price)}$</b>)"
             )
         payment_text = (
             "⏳ <b>Оплата заказа</b>\n"
@@ -5374,6 +5450,7 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
     )
     rate = await get_exchange_rate(curr_code)
     local_amount = round(float(total_price) * rate)
+    exact_local_str = _format_exact_local(local_amount, curr_symbol)
     orig_price = data.get("original_total_price") or total_price
     disc_pct = int(data.get("promo_discount_pct", 0) or 0)
     has_disc = disc_pct > 0 and float(orig_price) > float(total_price or 0)
@@ -5387,33 +5464,32 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
 
     if has_disc:
         amount_line = (
-            f"• Итого к оплате: <b>{local_amount:,} {curr_symbol}</b> "
+            f"💵 <b>Сумма к оплате: {exact_local_str}</b> "
             f"(<s>{_format_num(orig_price)}$</s> → <b>{_format_num(total_price)}$</b> "
             f"<b>-{disc_pct}%</b>)"
         )
     else:
         amount_line = (
-            f"• Итого к оплате: <b>{local_amount:,} {curr_symbol}</b>"
-            f" <i>({_format_num(total_price)}$)</i>"
+            f"💵 <b>Сумма к оплате: {exact_local_str}</b>"
         )
 
     if country == "Беларусь":
         text = (
-            f"💳 <b>{header_title} ({country})</b>\n"
-            "• Валюта перевода: <b>Российские рубли (RUB / ₽)</b>\n"
-            f"{amount_line}\n\n"
-            "⚠️ <b>Сделайте банковский перевод на эти реквизиты (в российских рублях — RUB):</b>\n\n"
+            f"💳 <b>{header_title} ({country})</b>\n\n"
+            f"{amount_line}\n"
+            "• Валюта перевода: <b>Российские рубли (RUB / ₽)</b>\n\n"
             f"<b>Банк:</b> {card['bank']}\n"
             f"<b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
+            "⚠️ <b>Переведите точную сумму в российских рублях (RUB) на указанные реквизиты.</b>\n"
             "💡 <i>После перевода нажмите кнопку ниже для отправки чека.</i>"
         )
     else:
         text = (
             f"💳 <b>{header_title} ({country})</b>\n\n"
             f"{amount_line}\n\n"
-            f"⚠️ <b>Совершите банковский перевод на эти реквизиты:</b>\n\n"
             f"<b>Банк:</b> {card['bank']}\n"
             f"<b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
+            "⚠️ <b>Переведите точную сумму на указанные реквизиты.</b>\n"
             "💡 <i>После перевода нажмите кнопку ниже для отправки чека.</i>"
         )
     keyboard = InlineKeyboardMarkup(
@@ -5512,14 +5588,14 @@ async def process_pay_cryptobot(callback: CallbackQuery, state: FSMContext):
     )
     if has_disc:
         sum_txt = (
-            f"<s>{_format_num(orig_price)} USDT</s> → "
-            f"<b>{_format_num(total_price)} USDT</b> <b>(-{disc_pct}%)</b>"
+            f"<b>{_format_num(total_price)} USDT</b> "
+            f"(<s>{_format_num(orig_price)} USDT</s> <b>-{disc_pct}%</b>)"
         )
     else:
         sum_txt = f"<b>{_format_num(total_price)} USDT</b>"
 
     text = (
-        f"🤖 <b>Cryptobot</b>\n\nСумма: {sum_txt}\n\nПосле оплаты"
+        f"🤖 <b>Cryptobot</b>\n\n💵 <b>Сумма к оплате: {sum_txt}</b>\n\nПосле оплаты"
         " нажмите кнопку проверки:"
     )
     await render_step(callback, state, "payment.jpg", text, keyboard)
@@ -5934,10 +6010,11 @@ async def start_web_server():
 
 
 async def main():
-    global BOT_INSTANCE
+    global BOT_INSTANCE, HTTP_SESSION
     await init_db()
     bot = Bot(token=BOT_TOKEN)
     BOT_INSTANCE = bot
+    HTTP_SESSION = ClientSession(timeout=ClientTimeout(total=3.0, connect=1.2))
     dp = Dispatcher()
     dp.include_router(router)
 
@@ -5955,15 +6032,20 @@ async def main():
     await restore_abandoned_reminders(bot)
     asyncio.create_task(start_web_server())
     asyncio.create_task(scheduled_broadcast(bot))
+    asyncio.create_task(warmup_banners(bot))
     await bot.delete_webhook(drop_pending_updates=True)
 
-    while True:
-        try:
-            logger.info("Запуск поллинга бота...")
-            await dp.start_polling(bot)
-        except Exception as e:
-            logger.error(f"Ошибка поллинга: {e}. Переподключение через 5 секунд...")
-            await asyncio.sleep(5)
+    try:
+        while True:
+            try:
+                logger.info("Запуск поллинга бота...")
+                await dp.start_polling(bot)
+            except Exception as e:
+                logger.error(f"Ошибка поллинга: {e}. Переподключение через 2 секунды...")
+                await asyncio.sleep(2)
+    finally:
+        if HTTP_SESSION and not HTTP_SESSION.closed:
+            await HTTP_SESSION.close()
 
 
 if __name__ == "__main__":
