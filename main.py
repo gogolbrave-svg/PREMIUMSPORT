@@ -202,19 +202,6 @@ ORDER_STEP_BADGES = {
     "summary": _build_step_header("07", "ПОДТВЕРЖДЕНИЕ", 14, 100),
 }
 
-STEP_ANIMATION_FRAMES = {
-    "service": "⚡ <i>Загрузка каталога...</i>\n<code>▰▰▱▱▱▱▱▱▱▱▱▱▱▱</code> <b>14%</b>",
-    "debt_info": "⚡ <i>Подготовка формы...</i>\n<code>▰▰▰▱▱▱▱▱▱▱▱▱▱▱</code> <b>20%</b>",
-    "debt_wallet": "⚡ <i>Переход к реквизитам...</i>\n<code>▰▰▰▱▱▱▱▱▱▱▱▱▱▱</code> <b>24%</b>",
-    "special_task": "⚡ <i>Подготовка формы...</i>\n<code>▰▰▰▱▱▱▱▱▱▱▱▱▱▱</code> <b>22%</b>",
-    "country": "⚡ <i>Синхронизация региона...</i>\n<code>▰▰▰▰▱▱▱▱▱▱▱▱▱▱</code> <b>29%</b>",
-    "target_location": "⚡ <i>Фиксация региона...</i>\n<code>▰▰▰▰▰▰▱▱▱▱▱▱▱▱</code> <b>43%</b>",
-    "target_data": "⚡ <i>Сохранение локации...</i>\n<code>▰▰▰▰▰▰▰▰▱▱▱▱▱▱</code> <b>57%</b>",
-    "photos": "⚡ <i>Обработка данных...</i>\n<code>▰▰▰▰▰▰▰▰▰▰▱▱▱▱</code> <b>71%</b>",
-    "urgency": "⚡ <i>Переход к срочности...</i>\n<code>▰▰▰▰▰▰▰▰▰▰▰▰▱▱</code> <b>86%</b>",
-    "summary": "⚡ <i>Формирование расчёта...</i>\n<code>▰▰▰▰▰▰▰▰▰▰▰▰▰▰</code> <b>100%</b>",
-}
-
 
 async def _push_nav_step(state: FSMContext, step_name: str):
     data = await state.get_data()
@@ -1873,14 +1860,13 @@ def get_banner_path(banner_name: str):
     return None
 
 
-# === УНИВЕРСАЛЬНАЯ ФУНКЦИЯ ЦЕЛЬНОГО ОБНОВЛЕНИЯ БАННЕРОВ (С КЕШИРОВАНИЕМ FILE_ID И АНИМАЦИЕЙ ПЕРЕХОДА) ===
+# === УНИВЕРСАЛЬНАЯ ФУНКЦИЯ ЦЕЛЬНОГО ОБНОВЛЕНИЯ БАННЕРОВ (С КЕШИРОВАНИЕМ FILE_ID) ===
 async def render_step(
     event: Message | CallbackQuery,
     state: FSMContext,
     banner_name: str,
     text: str,
     reply_markup: InlineKeyboardMarkup,
-    anim_frame: str | None = None,
 ):
     if isinstance(event, CallbackQuery):
         try:
@@ -1906,16 +1892,6 @@ async def render_step(
 
     if isinstance(event, CallbackQuery):
         msg = event.message
-        if anim_frame:
-            try:
-                if msg.photo:
-                    await msg.edit_caption(caption=anim_frame, parse_mode="HTML")
-                else:
-                    await msg.edit_text(text=anim_frame, parse_mode="HTML")
-                await asyncio.sleep(0.18)
-            except Exception:
-                pass
-
         if photo_source:
             try:
                 if msg.photo:
@@ -1980,27 +1956,6 @@ async def render_step(
             pass
 
         if bot_msg_id:
-            if anim_frame:
-                try:
-                    await bot.edit_message_caption(
-                        chat_id=chat_id,
-                        message_id=bot_msg_id,
-                        caption=anim_frame,
-                        parse_mode="HTML",
-                    )
-                    await asyncio.sleep(0.18)
-                except Exception:
-                    try:
-                        await bot.edit_message_text(
-                            chat_id=chat_id,
-                            message_id=bot_msg_id,
-                            text=anim_frame,
-                            parse_mode="HTML",
-                        )
-                        await asyncio.sleep(0.18)
-                    except Exception:
-                        pass
-
             try:
                 if photo_source:
                     sent_msg = await bot.edit_message_media(
@@ -2129,7 +2084,6 @@ async def _show_catalog_step(
         "catalog.jpg",
         text,
         build_catalog_keyboard(),
-        anim_frame=STEP_ANIMATION_FRAMES["service"],
     )
 
 
@@ -2161,7 +2115,6 @@ async def _show_debt_info_step(
         "catalog.jpg",
         text,
         keyboard,
-        anim_frame=STEP_ANIMATION_FRAMES["debt_info"],
     )
 
 
@@ -2194,7 +2147,6 @@ async def _show_debt_wallet_step(
         "catalog.jpg",
         text,
         keyboard,
-        anim_frame=STEP_ANIMATION_FRAMES["debt_wallet"],
     )
 
 
@@ -2227,7 +2179,6 @@ async def _show_special_task_step(
         "catalog.jpg",
         text,
         keyboard,
-        anim_frame=STEP_ANIMATION_FRAMES["special_task"],
     )
 
 
@@ -2261,7 +2212,6 @@ async def _show_target_location_step(
         "location.jpg",
         text,
         keyboard,
-        anim_frame=STEP_ANIMATION_FRAMES["target_location"],
     )
 
 
@@ -2294,7 +2244,6 @@ async def _show_target_data_step(
         "target_data.jpg",
         text,
         keyboard,
-        anim_frame=STEP_ANIMATION_FRAMES["target_data"],
     )
 
 
@@ -2356,7 +2305,6 @@ async def _show_photos_step(
         "photos.jpg",
         text,
         keyboard,
-        anim_frame=STEP_ANIMATION_FRAMES["photos"] if record_history else None,
     )
 
 
@@ -2405,7 +2353,6 @@ async def _show_urgency_step(
         "urgency.jpg",
         text,
         keyboard,
-        anim_frame=STEP_ANIMATION_FRAMES["urgency"],
     )
 
 
@@ -2493,7 +2440,6 @@ async def _show_summary_step(
         "summary.jpg",
         summary_text,
         keyboard,
-        anim_frame=STEP_ANIMATION_FRAMES["summary"],
     )
 
 
@@ -4876,7 +4822,6 @@ async def show_country_selection(
         "country.jpg",
         text,
         InlineKeyboardMarkup(inline_keyboard=kb_rows),
-        anim_frame=STEP_ANIMATION_FRAMES["country"],
     )
 
 
@@ -5026,7 +4971,6 @@ async def process_target_data(message: Message, state: FSMContext):
 @router.message(OrderForm.photos, F.photo)
 async def process_photo(message: Message, state: FSMContext):
     _track_user_step(message.from_user.id, "photos", message.from_user.username)
-    await asyncio.sleep(0.3)
 
     data = await state.get_data()
     photos = list(data.get("photos", []))
