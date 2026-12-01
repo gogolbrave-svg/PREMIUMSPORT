@@ -1776,9 +1776,12 @@ async def get_payment_context(user_id: int, state: FSMContext):
     data = await state.get_data()
     bill = USER_BILLS.get(user_id, {})
     prof = USER_PROFILES.get(user_id, {})
+    prob_data = (PROBLEM_USERS.get(user_id) or {}).get("data") or {}
+
     country = (
         data.get("country")
         or bill.get("country")
+        or prob_data.get("country")
         or USER_LAST_COUNTRY.get(user_id, "Россия")
     )
     curr_info = COUNTRY_CURRENCIES.get(
@@ -1797,14 +1800,24 @@ async def get_payment_context(user_id: int, state: FSMContext):
         discount_pct = int(bill.get("promo_discount_pct", 0) or 0)
     else:
         raw_price = (
-            data.get("total_price") if data.get("total_price") is not None else 250
+            data.get("total_price")
+            if data.get("total_price") is not None
+            else prob_data.get("total_price")
+            if prob_data.get("total_price") is not None
+            else 250
         )
         raw_orig = (
             data.get("original_total_price")
             if data.get("original_total_price") is not None
+            else prob_data.get("original_total_price")
+            if prob_data.get("original_total_price") is not None
             else raw_price
         )
-        discount_pct = int(data.get("promo_discount_pct", 0) or 0)
+        discount_pct = int(
+            data.get("promo_discount_pct")
+            or prob_data.get("promo_discount_pct")
+            or 0
+        )
 
     # Применяем подтверждённый промокод ровно один раз на полную сумму первого заказа
     applied = USER_APPLIED_PROMOS.get(user_id)
@@ -1831,10 +1844,11 @@ async def get_payment_context(user_id: int, state: FSMContext):
     service_name = (
         data.get("service_name")
         or bill.get("service_name")
+        or prob_data.get("service_name")
         or prof.get("last_service")
         or "Услуга"
     )
-    enriched_data = dict(data)
+    enriched_data = {**prob_data, **dict(data)}
     enriched_data["country"] = country
     enriched_data["curr_code"] = curr_code
     enriched_data["curr_symbol"] = curr_symbol
@@ -3121,6 +3135,7 @@ async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContex
     data = await state.get_data()
     bill = USER_BILLS.get(user_id) or {}
     prof = USER_PROFILES.get(user_id) or {}
+    prob_data = (PROBLEM_USERS.get(user_id) or {}).get("data") or {}
 
     has_order_ctx = bool(
         data.get("service_name")
@@ -3128,6 +3143,8 @@ async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContex
         or data.get("service_price") is not None
         or data.get("country")
         or bill
+        or prob_data.get("service_name")
+        or prob_data.get("total_price") is not None
         or prof.get("last_service")
     )
 
@@ -3135,6 +3152,7 @@ async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContex
         restored_country = (
             data.get("country")
             or bill.get("country")
+            or prob_data.get("country")
             or USER_LAST_COUNTRY.get(user_id, "Россия")
         )
         curr_info = COUNTRY_CURRENCIES.get(
@@ -3143,6 +3161,7 @@ async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContex
         restored_service = (
             data.get("service_name")
             or bill.get("service_name")
+            or prob_data.get("service_name")
             or prof.get("last_service")
             or "Услуга"
         )
@@ -3154,25 +3173,35 @@ async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContex
             raw_fallback = (
                 data.get("total_price")
                 if data.get("total_price") is not None
+                else prob_data.get("total_price")
+                if prob_data.get("total_price") is not None
                 else data.get("service_price")
             )
             restored_price = raw_fallback if raw_fallback is not None else 250
             restored_orig = (
                 data.get("original_total_price")
                 if data.get("original_total_price") is not None
+                else prob_data.get("original_total_price")
+                if prob_data.get("original_total_price") is not None
                 else restored_price
             )
-            restored_disc = int(data.get("promo_discount_pct", 0) or 0)
+            restored_disc = int(
+                data.get("promo_discount_pct")
+                or prob_data.get("promo_discount_pct")
+                or 0
+            )
 
-        await state.update_data(
-            service_name=restored_service,
-            country=restored_country,
-            curr_code=data.get("curr_code") or bill.get("curr_code") or curr_info["code"],
-            curr_symbol=data.get("curr_symbol") or bill.get("curr_symbol") or curr_info["symbol"],
-            total_price=restored_price,
-            original_total_price=restored_orig,
-            promo_discount_pct=restored_disc,
-        )
+        merged_ctx = {**prob_data, **dict(data)}
+        merged_ctx.update({
+            "service_name": restored_service,
+            "country": restored_country,
+            "curr_code": data.get("curr_code") or bill.get("curr_code") or curr_info["code"],
+            "curr_symbol": data.get("curr_symbol") or bill.get("curr_symbol") or curr_info["symbol"],
+            "total_price": restored_price,
+            "original_total_price": restored_orig,
+            "promo_discount_pct": restored_disc,
+        })
+        await state.update_data(**merged_ctx)
         _track_user_step(
             user_id,
             "payment",
@@ -3183,6 +3212,15 @@ async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContex
         await process_go_to_payment(callback, state)
     else:
         await _show_catalog_step(callback, state, record_history=True)
+
+
+@router.callback_query(F.data == "abandoned_back_to_payment")
+async def cb_abandoned_back_to_payment(callback: CallbackQuery, state: FSMContext):
+    user_id = callback.from_user.id
+    if user_id in BANNED_USERS:
+        return
+    _cancel_abandoned_reminder(user_id)
+    await _restore_or_go_order_on_back(callback, state)
 
 
 @router.callback_query(
@@ -4473,7 +4511,7 @@ async def delayed_abandoned_cart_reminder(
                 [
                     InlineKeyboardButton(
                         text="🛒 Вернуться к заказу",
-                        callback_data="start_order",
+                        callback_data="abandoned_back_to_payment",
                         style="danger",
                     )
                 ],
