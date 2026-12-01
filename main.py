@@ -6032,7 +6032,6 @@ async def main():
     await restore_abandoned_reminders(bot)
     asyncio.create_task(start_web_server())
     asyncio.create_task(scheduled_broadcast(bot))
-    asyncio.create_task(warmup_banners(bot))
     await bot.delete_webhook(drop_pending_updates=True)
 
     try:
@@ -6050,3 +6049,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+```[cite: 1]
