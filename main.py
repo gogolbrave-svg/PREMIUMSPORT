@@ -5480,7 +5480,6 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
             "• Валюта перевода: <b>Российские рубли (₽)</b>\n\n"
             f"<b>Банк:</b> {card['bank']}\n"
             f"<b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
-            "⚠️ <b>Переведите точную сумму в российских рублях (RUB) на указанные реквизиты.</b>\n"
             "💡 <i>После перевода нажмите кнопку ниже для отправки чека.</i>"
         )
     else:
@@ -5489,7 +5488,6 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
             f"{amount_line}\n\n"
             f"<b>Банк:</b> {card['bank']}\n"
             f"<b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
-            "⚠️ <b>Переведите точную сумму на указанные реквизиты.</b>\n"
             "💡 <i>После перевода нажмите кнопку ниже для отправки чека.</i>"
         )
     keyboard = InlineKeyboardMarkup(
