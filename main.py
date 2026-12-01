@@ -5219,7 +5219,7 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
             price_note = f"<b>Сумма к оплате: {_format_num(total_price)} USDT</b>"
         payment_text = (
             "⏳ <b>Оплата заказа</b>\n"
-            "👇 <b>Выберите способ оплаты ниже:</b>\n\n"
+            "<b>Выберите способ оплаты ниже:</b>\n\n"
             "⚠️ <b>Внимание:</b> Для сумм свыше 600$ оплата"
             " картами недоступна. Доступен Cryptobot и оплата звёздами.\n\n"
             f"{price_note}"
@@ -5278,7 +5278,7 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
             )
         payment_text = (
             "⏳ <b>Оплата заказа</b>\n"
-            "👇 <b>Выберите способ оплаты ниже:</b>\n\n"
+            "<b>Выберите способ оплаты ниже:</b>\n\n"
             f"{bill_prefix}"
             f"💳 <b>Способы оплаты ({country})</b>\n"
             f"{sum_line}"
