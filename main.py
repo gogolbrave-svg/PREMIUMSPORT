@@ -4604,7 +4604,7 @@ async def cmd_reputation_msg(message: Message, state: FSMContext):
     _touch_user_activity(message.from_user.id, message.from_user.username)
     completed, in_progress, new_requests = get_reputation_stats()
     text = (
-        "🛡️ <b>Гарантия</b>\n\n"
+        "🛡️ <b>Гарантия сервиса</b>\n\n"
         f"• Успешно выполнено задач: <b>{completed:,}</b>\n"
         f"• В активной работе: <b>{in_progress}</b>\n"
         f"• Новых заявок сегодня: <b>{new_requests}</b>\n\n"
