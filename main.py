@@ -5280,7 +5280,7 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
             "⏳ <b>Оплата заказа</b>\n"
             "👇 <b>Выберите способ оплаты ниже:</b>\n\n"
             f"{bill_prefix}"
-            f"💳 <b>Способ оплаты ({country})</b>\n"
+            f"💳 <b>Оплата заказа ({country})</b>\n"
             f"{sum_line}"
         )
         keyboard = build_payment_keyboard(
