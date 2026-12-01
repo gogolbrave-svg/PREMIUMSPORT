@@ -5460,7 +5460,7 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
         await process_go_to_payment(callback, state)
         return
 
-    header_title = "Оплата по реквизитам"
+    header_title = "Оплата картой"
 
     if has_disc:
         amount_line = (
