@@ -202,30 +202,77 @@ STEP_RANKS = {
     "paid": 12,
 }
 
-# === ДИЗАЙНЕРСКИЙ ПРОГРЕСС-БАР НА ШАГАХ ЗАКАЗА ===
+# === ДИЗАЙНЕРСКИЙ ПРОГРЕСС-БАР НА ШАГАХ ЗАКАЗА И ОПЛАТЫ ===
 def _build_step_header(step_num: str, title: str, filled_blocks: int, pct: int) -> str:
     total_blocks = 14
     filled = max(1, min(total_blocks, filled_blocks))
     bar = "▰" * filled + "▱" * (total_blocks - filled)
     return (
-        f"◈ <b>ЭТАП {step_num} / 07 · {title}</b>\n"
-        f"<code>{bar}</code> <b>{pct}%</b>\n"
-        f"━━━━━━━━━━━━━━━━━━"
+        f"❖ <b>ЭТАП {step_num} / 05 · {title}</b>\n"
+        f"<code>{bar}</code> <b>{pct}%</b>"
     )
 
 
-ORDER_STEP_BADGES = {
-    "service": _build_step_header("01", "ВЫБОР УСЛУГИ", 2, 14),
-    "debt_info": _build_step_header("01.1", "ДЕТАЛИ ДОЛГА", 3, 20),
-    "debt_wallet": _build_step_header("01.2", "КОШЕЛЁК ВОЗВРАТА", 3, 24),
-    "special_task": _build_step_header("01.1", "ОПИСАНИЕ ЗАДАЧИ", 3, 22),
-    "country": _build_step_header("02", "ВЫБОР СТРАНЫ", 4, 29),
-    "target_location": _build_step_header("03", "ЛОКАЦИЯ ЦЕЛИ", 6, 43),
-    "target_data": _build_step_header("04", "ДАННЫЕ ЦЕЛИ", 8, 57),
-    "photos": _build_step_header("05", "ФОТО МАТЕРИАЛЫ", 10, 71),
-    "urgency": _build_step_header("06", "СРОЧНОСТЬ", 12, 86),
-    "summary": _build_step_header("07", "ПОДТВЕРЖДЕНИЕ", 14, 100),
+PAYMENT_STAGE_HEADERS = {
+    "method": _build_step_header("04", "СПОСОБ ОПЛАТЫ", 11, 80),
+    "card": _build_step_header("05", "ПЕРЕВОД ПО РЕКВИЗИТАМ", 14, 100),
+    "cryptobot": _build_step_header("05", "ОПЛАТА ЧЕРЕЗ CRYPTOBOT", 14, 100),
+    "stars": _build_step_header("05", "ОПЛАТА ЗВЁЗДАМИ", 14, 100),
 }
+
+
+ORDER_STEP_BADGES = {
+    "service": _build_step_header("01", "ВЫБОР УСЛУГИ", 3, 20),
+    "debt_info": _build_step_header("01", "ДЕТАЛИ ДОЛГА", 4, 25),
+    "debt_wallet": _build_step_header("01", "КОШЕЛЁК ВОЗВРАТА", 4, 30),
+    "special_task": _build_step_header("01", "ОПИСАНИЕ ЗАДАЧИ", 4, 28),
+    "country": _build_step_header("02", "ВЫБОР СТРАНЫ", 6, 40),
+    "target_location": _build_step_header("02", "ЛОКАЦИЯ ЦЕЛИ", 7, 50),
+    "target_data": _build_step_header("03", "ДАННЫЕ ЦЕЛИ", 8, 60),
+    "photos": _build_step_header("03", "ФОТО МАТЕРИАЛЫ", 9, 65),
+    "urgency": _build_step_header("03", "СРОЧНОСТЬ", 10, 72),
+    "summary": _build_step_header("04", "ПОДТВЕРЖДЕНИЕ", 11, 80),
+}
+
+
+async def _stage_handler(
+    event: Message | CallbackQuery,
+    state: FSMContext,
+    stage_key: str,
+    text: str,
+    reply_markup: InlineKeyboardMarkup,
+    banner_name: str = "payment.jpg",
+    service_name: str | None = None,
+):
+    user_id = event.from_user.id
+    username = event.from_user.username
+    if stage_key == "method":
+        _track_user_step(user_id, "payment", username, service_name=service_name)
+        await state.set_state(OrderForm.payment)
+    else:
+        _track_user_step(user_id, "payment_method", username, service_name=service_name)
+    header = PAYMENT_STAGE_HEADERS.get(stage_key, PAYMENT_STAGE_HEADERS["method"])
+    full_text = f"{header}\n\n{text}" if text else header
+    await render_step(event, state, banner_name, full_text, reply_markup)
+
+
+@router.callback_query(F.data.startswith("stage_step_"))
+async def cb_stage_step(callback: CallbackQuery, state: FSMContext):
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    stage_key = callback.data.removeprefix("stage_step_")
+    if stage_key == "method":
+        await process_go_to_payment(callback, state)
+    elif stage_key == "card":
+        await process_pay_card_option(callback, state)
+    elif stage_key == "cryptobot":
+        await process_pay_cryptobot(callback, state)
+    elif stage_key == "stars":
+        await process_pay_stars(callback, state)
+    else:
+        await process_go_to_payment(callback, state)
 
 
 async def _push_nav_step(state: FSMContext, step_name: str):
@@ -710,22 +757,21 @@ async def _issue_bill_to_client(
 
     if discount_pct > 0:
         sum_line = (
-            f"<b>Сумма к оплате: {exact_local_str}</b> "
+            f"💵 <b>Сумма к оплате: {exact_local_str}</b> "
             f"(<s>{_format_num(original_price)}$</s> → <b>{amount_str}$</b> "
             f"<b>-{discount_pct}%</b>)"
         )
     else:
         sum_line = (
-            f"<b>Сумма к оплате: {exact_local_str}</b> "
-            f"(<b>{amount_str}$</b>)"
+            f"💵 <b>Сумма к оплате: {amount_str}$</b> "
+            f"(<b>{exact_local_str}</b>)"
         )
 
     bill_text = (
-        "⏳ <b>Оплата заказа</b>\n"
-        "<b>Выберите способ оплаты ниже:</b>\n\n"
-        f"🧾 <b>Счет на {service_name}</b>\n"
-        f"💳 <b>Способы оплаты ({country})</b>\n"
-        f"{sum_line}"
+        f"{PAYMENT_STAGE_HEADERS['method']}\n\n"
+        "⏳ <b>Оплата заказа</b>\n\n"
+        f"{sum_line}\n\n"
+        "Выберите способ оплаты ниже 👇"
     )
 
     remind_at = datetime.datetime.now() + datetime.timedelta(minutes=20)
@@ -5212,17 +5258,15 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
     if is_crypto_only:
         if has_disc:
             price_note = (
-                f"<b>Сумма к оплате: {_format_num(total_price)} USDT</b> "
+                f"💵 <b>Сумма к оплате: {_format_num(total_price)} USDT</b> "
                 f"(<s>{_format_num(orig_price)} USDT</s> <b>-{disc_pct}%</b>)"
             )
         else:
-            price_note = f"<b>Сумма к оплате: {_format_num(total_price)} USDT</b>"
+            price_note = f"💵 <b>Сумма к оплате: {_format_num(total_price)} USDT</b>"
         payment_text = (
-            "⏳ <b>Оплата заказа</b>\n"
-            "<b>Выберите способ оплаты ниже:</b>\n\n"
-            "⚠️ <b>Внимание:</b> Для сумм свыше 600$ оплата"
-            " картами недоступна. Доступен Cryptobot и оплата звёздами.\n\n"
-            f"{price_note}"
+            "⏳ <b>Оплата заказа</b>\n\n"
+            f"{price_note}\n\n"
+            "Выберите способ оплаты ниже 👇"
         )
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -5262,32 +5306,35 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
             ]
         )
     else:
-        bill_prefix = (
-            f"🧾 <b>Счет на {service_name}</b>\n" if user_id in USER_BILLS else ""
-        )
         if has_disc:
             sum_line = (
-                f"<b>Сумма к оплате: {exact_local_str}</b> "
+                f"💵 <b>Сумма к оплате: {exact_local_str}</b> "
                 f"(<s>{_format_num(orig_price)}$</s> → <b>{_format_num(total_price)}$</b> "
                 f"<b>-{disc_pct}%</b>)"
             )
         else:
             sum_line = (
-                f"<b>Сумма к оплате: {exact_local_str}</b> "
-                f"(<b>{_format_num(total_price)}$</b>)"
+                f"💵 <b>Сумма к оплате: {_format_num(total_price)}$</b> "
+                f"(<b>{exact_local_str}</b>)"
             )
         payment_text = (
-            "⏳ <b>Оплата заказа</b>\n"
-            "<b>Выберите способ оплаты ниже:</b>\n\n"
-            f"{bill_prefix}"
-            f"💳 <b>Способы оплаты ({country})</b>\n"
-            f"{sum_line}"
+            "⏳ <b>Оплата заказа</b>\n\n"
+            f"{sum_line}\n\n"
+            "Выберите способ оплаты ниже 👇"
         )
         keyboard = build_payment_keyboard(
             country, back_callback="order_back_step", total_price=total_price
         )
 
-    await render_step(callback, state, "payment.jpg", payment_text, keyboard)
+    await _stage_handler(
+        callback,
+        state,
+        stage_key="method",
+        text=payment_text,
+        reply_markup=keyboard,
+        banner_name="payment.jpg",
+        service_name=service_name,
+    )
 
 
 # === ОПЛАТА TELEGRAM STARS (XTR) — БЕЗ ЛИМИТА ПО СУММЕ, ПРИВЯЗКА К ВЫВОДУ ===
@@ -5445,7 +5492,7 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
     user_id = callback.from_user.id
     _track_user_step(user_id, "payment_method", callback.from_user.username)
     await state.update_data(payment_method="card")
-    data, country, curr_code, curr_symbol, total_price, _ = (
+    data, country, curr_code, curr_symbol, total_price, service_name = (
         await get_payment_context(user_id, state)
     )
     rate = await get_exchange_rate(curr_code)
@@ -5460,36 +5507,23 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
         await process_go_to_payment(callback, state)
         return
 
-    header_title = "Оплата картой"
-
     if has_disc:
         amount_line = (
-            f"<b>Сумма к оплате: {exact_local_str}</b> "
+            f"💵 <b>Сумма к оплате: {exact_local_str}</b> "
             f"(<s>{_format_num(orig_price)}$</s> → <b>{_format_num(total_price)}$</b> "
             f"<b>-{disc_pct}%</b>)"
         )
     else:
         amount_line = (
-            f"<b>Сумма к оплате: {exact_local_str}</b>"
+            f"💵 <b>Сумма к оплате: {exact_local_str}</b>"
         )
 
-    if country == "Беларусь":
-        text = (
-            f"💳 <b>{header_title} ({country})</b>\n\n"
-            f"{amount_line}\n"
-            "• Валюта перевода: <b>Российские рубли (₽)</b>\n\n"
-            f"<b>Банк:</b> {card['bank']}\n"
-            f"<b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
-            "💡 <i>После перевода нажмите кнопку ниже для отправки чека.</i>"
-        )
-    else:
-        text = (
-            f"💳 <b>{header_title} ({country})</b>\n\n"
-            f"{amount_line}\n\n"
-            f"<b>Банк:</b> {card['bank']}\n"
-            f"<b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
-            "💡 <i>После перевода нажмите кнопку ниже для отправки чека.</i>"
-        )
+    text = (
+        f"{amount_line}\n\n"
+        f"<b>Банк:</b> {card['bank']}\n"
+        f"<b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
+        "<i>После перевода нажмите кнопку ниже для отправки квитанции.</i>"
+    )
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -5506,7 +5540,15 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
             ],
         ]
     )
-    await render_step(callback, state, "payment.jpg", text, keyboard)
+    await _stage_handler(
+        callback,
+        state,
+        stage_key="card",
+        text=text,
+        reply_markup=keyboard,
+        banner_name="payment.jpg",
+        service_name=service_name,
+    )
 
 
 @router.callback_query(F.data == "payment_help_manager")
@@ -5547,7 +5589,7 @@ async def process_pay_cryptobot(callback: CallbackQuery, state: FSMContext):
         pass
     user_id = callback.from_user.id
     _track_user_step(user_id, "payment_method", callback.from_user.username)
-    data, _, _, _, total_price, _ = await get_payment_context(
+    data, _, _, _, total_price, service_name = await get_payment_context(
         user_id, state
     )
     if float(total_price) <= 0:
@@ -5593,10 +5635,18 @@ async def process_pay_cryptobot(callback: CallbackQuery, state: FSMContext):
         sum_txt = f"<b>{_format_num(total_price)} USDT</b>"
 
     text = (
-        f"🤖 <b>Cryptobot</b>\n\n💵 <b>Сумма к оплате: {sum_txt}</b>\n\nПосле оплаты"
+        f"🤖 CryptoBot\n\n💵 <b>Сумма к оплате: {sum_txt}</b>\n\nПосле оплаты"
         " нажмите кнопку проверки:"
     )
-    await render_step(callback, state, "payment.jpg", text, keyboard)
+    await _stage_handler(
+        callback,
+        state,
+        stage_key="cryptobot",
+        text=text,
+        reply_markup=keyboard,
+        banner_name="payment.jpg",
+        service_name=service_name,
+    )
 
 
 @router.callback_query(F.data == "cryptobot_check_success")
