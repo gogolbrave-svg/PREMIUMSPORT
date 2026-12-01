@@ -185,7 +185,7 @@ def _build_step_header(step_num: str, title: str, filled_blocks: int, pct: int) 
     return (
         f"◈ <b>ЭТАП {step_num} / 07 · {title}</b>\n"
         f"<code>{bar}</code> <b>{pct}%</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━"
+        f"━━━━━━━━━━━━━━━━━"
     )
 
 
