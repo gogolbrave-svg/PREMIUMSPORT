@@ -21,7 +21,7 @@ from aiogram.types import (
     InputMediaPhoto,
     PreCheckoutQuery,
 )
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
 import asyncpg
 from dotenv import load_dotenv
 
@@ -143,15 +143,28 @@ BOT_INSTANCE: Bot | None = None
 HTTP_SESSION: ClientSession | None = None
 _EXCHANGE_RATE_CACHE: dict[str, tuple[float, float]] = {}  # currency -> (rate, monotonic_ts)
 _EXCHANGE_CACHE_TTL = 120.0
+_INFLIGHT_CALLBACKS: set[str] = set()
 
 router = Router()
+
+
+async def _fast_answer_cb(callback: CallbackQuery, text: str | None = None, show_alert: bool = False):
+    try:
+        if text is not None:
+            await callback.answer(text=text, show_alert=show_alert)
+        else:
+            await callback.answer()
+    except Exception:
+        pass
 
 
 async def get_http_session() -> ClientSession:
     global HTTP_SESSION
     if HTTP_SESSION is None or HTTP_SESSION.closed:
+        connector = TCPConnector(limit=64, limit_per_host=20, ttl_dns_cache=300)
         HTTP_SESSION = ClientSession(
-            timeout=ClientTimeout(total=3.0, connect=1.2)
+            connector=connector,
+            timeout=ClientTimeout(total=2.5, connect=1.0),
         )
     return HTTP_SESSION
 
@@ -258,10 +271,7 @@ async def _stage_handler(
 
 @router.callback_query(F.data.startswith("stage_step_"))
 async def cb_stage_step(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     stage_key = callback.data.removeprefix("stage_step_")
     if stage_key == "method":
         await process_go_to_payment(callback, state)
@@ -686,7 +696,7 @@ async def _deliver_send_message_to_client(
         return True, ""
     except Exception as first_err:
         logger.warning(f"Повторная попытка отправки клиенту {target_user_id} после ошибки: {first_err}")
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.03)
         try:
             await bot.send_message(
                 chat_id=target_user_id,
@@ -813,7 +823,7 @@ async def _issue_bill_to_client(
             break
         except Exception as e:
             last_err = str(e)
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.03)
 
     if sent_bill is not None:
         USER_BILLS[target_user_id]["bill_msg_id"] = sent_bill.message_id
@@ -1128,7 +1138,13 @@ async def init_db():
         return
 
     dsn = DATABASE_URL.replace("postgres://", "postgresql://", 1)
-    DB_POOL = await asyncpg.create_pool(dsn=dsn, min_size=1, max_size=10)
+    DB_POOL = await asyncpg.create_pool(
+        dsn=dsn,
+        min_size=2,
+        max_size=12,
+        timeout=5.0,
+        command_timeout=10.0,
+    )
 
     async with DB_POOL.acquire() as conn:
         await conn.execute("""
@@ -1315,7 +1331,7 @@ async def init_db():
         ):
             ABANDONED_DEADLINES[int(row["user_id"])] = row["remind_at"]
 
-    DB_WRITE_QUEUE = asyncio.Queue()
+    DB_WRITE_QUEUE = asyncio.Queue(maxsize=4096)
     asyncio.create_task(db_writer_worker())
     logger.info("✅ PostgreSQL подключен и синхронизирован.")
 
@@ -1522,7 +1538,10 @@ def queue_db(action: tuple):
     if not DATABASE_URL:
         return
     if DB_WRITE_QUEUE is not None:
-        DB_WRITE_QUEUE.put_nowait(action)
+        try:
+            DB_WRITE_QUEUE.put_nowait(action)
+        except asyncio.QueueFull:
+            asyncio.create_task(_exec_db_action(action))
     else:
         asyncio.create_task(_exec_db_action(action))
 
@@ -1551,7 +1570,7 @@ def _touch_user_activity(user_id: int, username: str | None = None):
     prof["last_seen"] = now_dt
 
 
-# === MIDDLEWARE ДЛЯ ПРОВЕРКИ БАНА ===
+# === MIDDLEWARE ДЛЯ ПРОВЕРКИ БАНА И ЗАЩИТЫ ОТ ДУБЛЕЙ ===
 @router.message.middleware()
 async def ban_middleware(handler, event, data):
     if event.from_user and event.from_user.id in BANNED_USERS:
@@ -1560,10 +1579,17 @@ async def ban_middleware(handler, event, data):
 
 
 @router.callback_query.middleware()
-async def ban_callback_middleware(handler, event, data):
+async def ban_callback_middleware(handler, event: CallbackQuery, data):
     if event.from_user and event.from_user.id in BANNED_USERS:
         return
-    return await handler(event, data)
+    lock_key = f"{event.from_user.id if event.from_user else 0}:{event.id}"
+    if lock_key in _INFLIGHT_CALLBACKS:
+        return
+    _INFLIGHT_CALLBACKS.add(lock_key)
+    try:
+        return await handler(event, data)
+    finally:
+        _INFLIGHT_CALLBACKS.discard(lock_key)
 
 
 # === СЛОВАРЬ ВАЛЮТ ДЛЯ СТРАН (БЕЛАРУСЬ СЧИТАЕТСЯ В RUB) ===
@@ -1960,10 +1986,7 @@ async def render_step(
     reply_markup: InlineKeyboardMarkup,
 ):
     if isinstance(event, CallbackQuery):
-        try:
-            await event.answer()
-        except Exception:
-            pass
+        await _fast_answer_cb(event)
 
     bot = event.bot
     chat_id = (
@@ -1993,7 +2016,10 @@ async def render_step(
                         reply_markup=reply_markup,
                     )
                 else:
-                    await msg.delete()
+                    try:
+                        await msg.delete()
+                    except Exception:
+                        pass
                     sent_msg = await bot.send_photo(
                         chat_id=chat_id,
                         photo=photo_source,
@@ -2569,10 +2595,7 @@ async def _navigate_to_step_key(
 
 @router.callback_query(F.data == "order_back_step")
 async def cb_order_back_step(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     current_state = await state.get_state()
     data = await state.get_data()
     service_name = data.get("service_name") or ""
@@ -3092,10 +3115,7 @@ async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContex
     user_id = callback.from_user.id
     if user_id in BANNED_USERS:
         return
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
 
     _touch_user_activity(user_id, callback.from_user.username)
     data = await state.get_data()
@@ -3175,26 +3195,22 @@ async def cb_promo_back_to_order(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "promo_code_entry")
 async def cb_promo_code_entry(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
     user_id = callback.from_user.id
     _touch_user_activity(user_id, callback.from_user.username)
 
     if _get_client_paid_orders(user_id):
-        await callback.answer(
-            "❌ Промокод доступен только на первый заказ.", show_alert=True
-        )
+        await _fast_answer_cb(callback, "❌ Промокод доступен только на первый заказ.", show_alert=True)
         return
 
     if user_id in USED_PROMO_USERS or user_id in USER_APPLIED_PROMOS:
-        await callback.answer(
+        await _fast_answer_cb(
+            callback,
             "❌ Вы уже использовали промокод (он применяется только один раз).",
             show_alert=True,
         )
         return
 
+    await _fast_answer_cb(callback)
     await state.set_state(OrderForm.promo_code)
 
     text = (
@@ -3252,7 +3268,6 @@ async def process_promo_code_input(message: Message, state: FSMContext):
         )
         return
 
-    # Определяем процент скидки по промокоду (BLOODYEAR = 30%, START = 20%, для прочих кодов — 10% по умолчанию)
     if code_upper == "BLOODYEAR":
         discount_pct = 30
     elif code_upper == "START":
@@ -3367,34 +3382,34 @@ async def _finalize_promo_staff_message(bot: Bot, req: dict, decision_label: str
 @router.callback_query(F.data.startswith("promo_approve_"))
 async def cb_promo_approve(callback: CallbackQuery, state: FSMContext):
     if not is_staff(callback.from_user.id):
-        await callback.answer("⛔ Недостаточно прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
 
     try:
         req_id = int(callback.data.split("_")[-1])
     except ValueError:
-        await callback.answer("Ошибка", show_alert=True)
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
         return
 
     req = PROMO_REQUESTS.get(req_id)
     if not req:
-        await callback.answer("Заявка не найдена", show_alert=True)
+        await _fast_answer_cb(callback, "Заявка не найдена", show_alert=True)
         return
 
     if req_id in PROMO_DECIDED_REQUESTS:
-        await callback.answer("Заявка уже обработана", show_alert=True)
+        await _fast_answer_cb(callback, "Заявка уже обработана", show_alert=True)
         return
 
     uid = req["user_id"]
     if uid in BANNED_USERS:
-        await callback.answer("Пользователь заблокирован", show_alert=True)
+        await _fast_answer_cb(callback, "Пользователь заблокирован", show_alert=True)
         return
 
     if _get_client_paid_orders(uid) or uid in USED_PROMO_USERS or uid in USER_APPLIED_PROMOS:
         PROMO_DECIDED_REQUESTS.add(req_id)
         req["status"] = "rejected_already_used"
         await _finalize_promo_staff_message(callback.bot, req, "❌ Отменено (промокод уже использован или заказ оплачен)")
-        await callback.answer("У клиента уже оплачен заказ или использован промокод", show_alert=True)
+        await _fast_answer_cb(callback, "У клиента уже оплачен заказ или использован промокод", show_alert=True)
         return
 
     PROMO_DECIDED_REQUESTS.add(req_id)
@@ -3402,7 +3417,6 @@ async def cb_promo_approve(callback: CallbackQuery, state: FSMContext):
     USED_PROMO_USERS.add(uid)
     queue_db(("promo_used_add", uid, req["code"], req["discount_pct"]))
 
-    # Берём актуальную полную сумму заказа или счёта (без повторного дисконтирования)
     bill = USER_BILLS.get(uid) or {}
     raw_full = bill.get("original_total_price") or bill.get("total_price") or req.get("base_full_price") or 0
     if not raw_full and callback.from_user.id == uid:
@@ -3456,28 +3470,28 @@ async def cb_promo_approve(callback: CallbackQuery, state: FSMContext):
     except Exception as e:
         logger.warning(f"Не удалось уведомить клиента {uid} о подтверждении промокода: {e}")
 
-    await callback.answer(f"✅ Промокод подтверждён (-{disc_pct}%)", show_alert=True)
+    await _fast_answer_cb(callback, f"✅ Промокод подтверждён (-{disc_pct}%)", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("promo_reject_"))
 async def cb_promo_reject(callback: CallbackQuery):
     if not is_staff(callback.from_user.id):
-        await callback.answer("⛔ Недостаточно прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
 
     try:
         req_id = int(callback.data.split("_")[-1])
     except ValueError:
-        await callback.answer("Ошибка", show_alert=True)
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
         return
 
     req = PROMO_REQUESTS.get(req_id)
     if not req:
-        await callback.answer("Заявка не найдена", show_alert=True)
+        await _fast_answer_cb(callback, "Заявка не найдена", show_alert=True)
         return
 
     if req_id in PROMO_DECIDED_REQUESTS:
-        await callback.answer("Заявка уже обработана", show_alert=True)
+        await _fast_answer_cb(callback, "Заявка уже обработана", show_alert=True)
         return
 
     PROMO_DECIDED_REQUESTS.add(req_id)
@@ -3498,7 +3512,7 @@ async def cb_promo_reject(callback: CallbackQuery):
         except Exception as e:
             logger.warning(f"Не удалось уведомить клиента {uid} об отклонении промокода: {e}")
 
-    await callback.answer("❌ Промокод отклонён", show_alert=True)
+    await _fast_answer_cb(callback, "❌ Промокод отклонён", show_alert=True)
 
 
 # === КЛИЕНТСКИЕ КНОПКИ ПОД СООБЩЕНИЕМ ОТ МЕНЕДЖЕРА ===
@@ -3508,12 +3522,10 @@ async def cb_client_reply_manager(callback: CallbackQuery, state: FSMContext):
     _touch_user_activity(user_id, callback.from_user.username)
     dlg = ACTIVE_DIALOGS.get(user_id)
     if not dlg or dlg.get("closed"):
-        await callback.answer(
-            "🔒 Это обращение уже закрыто.", show_alert=True
-        )
+        await _fast_answer_cb(callback, "🔒 Это обращение уже закрыто.", show_alert=True)
         return
 
-    await callback.answer()
+    await _fast_answer_cb(callback)
     await state.set_state(ClientReplyForm.waiting_message)
     kb = InlineKeyboardMarkup(
         inline_keyboard=[[
@@ -3533,10 +3545,7 @@ async def cb_client_reply_manager(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "client_close_dialog")
 async def cb_client_close_dialog(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer("🔒 Обращение закрыто")
-    except Exception:
-        pass
+    await _fast_answer_cb(callback, "🔒 Обращение закрыто")
     user_id = callback.from_user.id
     _close_dialog_state(user_id)
     for t in TICKETS.values():
@@ -3593,10 +3602,10 @@ async def process_client_reply_to_manager(message: Message, state: FSMContext):
 @router.callback_query(F.data == "staff_cancel_mode")
 async def cb_staff_cancel_mode(callback: CallbackQuery, state: FSMContext):
     if not is_staff(callback.from_user.id):
-        await callback.answer("⛔ Недостаточно прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
     await state.clear()
-    await callback.answer("❌ Режим ввода отменен")
+    await _fast_answer_cb(callback, "❌ Режим ввода отменен")
     try:
         await callback.message.edit_text("❌ Режим ввода отменен.")
     except Exception:
@@ -3605,7 +3614,7 @@ async def cb_staff_cancel_mode(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("tkt_noop_"))
 async def cb_ticket_noop(callback: CallbackQuery):
-    await callback.answer("🔒 Обращение уже закрыто", show_alert=False)
+    await _fast_answer_cb(callback, "🔒 Обращение уже закрыто", show_alert=False)
 
 
 async def _close_ticket_by_id(bot: Bot, tid: int, target_user_id: int | None = None):
@@ -3634,17 +3643,17 @@ async def _close_ticket_by_id(bot: Bot, tid: int, target_user_id: int | None = N
 @router.callback_query(F.data.startswith("tkt_close_"))
 async def cb_ticket_close(callback: CallbackQuery):
     if not is_staff(callback.from_user.id):
-        await callback.answer("⛔ Недостаточно прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
     try:
         tid = int(callback.data.split("_")[-1])
     except ValueError:
-        await callback.answer("Ошибка", show_alert=True)
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
         return
 
     ticket = TICKETS.get(tid)
     if not ticket:
-        await callback.answer("Обращение не найдено", show_alert=True)
+        await _fast_answer_cb(callback, "Обращение не найдено", show_alert=True)
         return
 
     await _close_ticket_by_id(callback.bot, tid, ticket.get("user_id"))
@@ -3654,18 +3663,18 @@ async def cb_ticket_close(callback: CallbackQuery):
         )
     except Exception:
         pass
-    await callback.answer("🔒 Обращение закрыто")
+    await _fast_answer_cb(callback, "🔒 Обращение закрыто")
 
 
 @router.callback_query(F.data.startswith("order_close_"))
 async def cb_order_close_dialog(callback: CallbackQuery):
     if not is_staff(callback.from_user.id):
-        await callback.answer("⛔ Недостаточно прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
     try:
         target_user_id = int(callback.data.split("_")[-1])
     except ValueError:
-        await callback.answer("Ошибка", show_alert=True)
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
         return
 
     _close_dialog_state(target_user_id)
@@ -3673,7 +3682,7 @@ async def cb_order_close_dialog(callback: CallbackQuery):
     for t in TICKETS.values():
         if t.get("user_id") == target_user_id:
             t["status"] = "🔒 Закрыто"
-    await callback.answer("🔒 Обращение / диалог закрыт")
+    await _fast_answer_cb(callback, "🔒 Обращение / диалог закрыт")
 
 
 async def _enter_staff_mode(
@@ -3684,7 +3693,7 @@ async def _enter_staff_mode(
     target_user_id: int,
     tid: int | None = None,
 ):
-    await callback.answer()
+    await _fast_answer_cb(callback)
     await state.set_state(fsm_state)
     await state.update_data(reply_target_user_id=target_user_id, reply_ticket_id=tid)
     await callback.message.answer(
@@ -3697,19 +3706,19 @@ async def _enter_staff_mode(
 @router.callback_query(F.data.startswith("tkt_reply_"))
 async def cb_ticket_reply(callback: CallbackQuery, state: FSMContext):
     if not is_staff(callback.from_user.id):
-        await callback.answer("⛔ Недостаточно прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
     try:
         tid = int(callback.data.split("_")[-1])
     except ValueError:
-        await callback.answer("Ошибка", show_alert=True)
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
         return
     ticket = TICKETS.get(tid)
     if not ticket:
-        await callback.answer("Обращение не найдено", show_alert=True)
+        await _fast_answer_cb(callback, "Обращение не найдено", show_alert=True)
         return
     if ticket.get("status") == "🔒 Закрыто":
-        await callback.answer("🔒 Обращение уже закрыто", show_alert=True)
+        await _fast_answer_cb(callback, "🔒 Обращение уже закрыто", show_alert=True)
         return
     await _enter_staff_mode(callback, state, StaffDirectForm.waiting_reply, "reply", ticket["user_id"], tid=tid)
 
@@ -3717,16 +3726,16 @@ async def cb_ticket_reply(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data.startswith("tkt_bill_"))
 async def cb_ticket_bill(callback: CallbackQuery, state: FSMContext):
     if not is_staff(callback.from_user.id):
-        await callback.answer("⛔ Недостаточно прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
     try:
         tid = int(callback.data.split("_")[-1])
     except ValueError:
-        await callback.answer("Ошибка", show_alert=True)
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
         return
     ticket = TICKETS.get(tid)
     if not ticket:
-        await callback.answer("Обращение не найдено", show_alert=True)
+        await _fast_answer_cb(callback, "Обращение не найдено", show_alert=True)
         return
     await _enter_staff_mode(callback, state, StaffDirectForm.waiting_bill, "bill", ticket["user_id"], tid=tid)
 
@@ -3734,16 +3743,16 @@ async def cb_ticket_bill(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data.startswith("tkt_replybill_"))
 async def cb_ticket_reply_and_bill(callback: CallbackQuery, state: FSMContext):
     if not is_staff(callback.from_user.id):
-        await callback.answer("⛔ Недостаточно прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
     try:
         tid = int(callback.data.split("_")[-1])
     except ValueError:
-        await callback.answer("Ошибка", show_alert=True)
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
         return
     ticket = TICKETS.get(tid)
     if not ticket:
-        await callback.answer("Обращение не найдено", show_alert=True)
+        await _fast_answer_cb(callback, "Обращение не найдено", show_alert=True)
         return
     await _enter_staff_mode(callback, state, StaffDirectForm.waiting_reply_and_bill, "replybill", ticket["user_id"], tid=tid)
 
@@ -3751,56 +3760,56 @@ async def cb_ticket_reply_and_bill(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data.startswith("tkt_work_"))
 async def cb_ticket_set_work(callback: CallbackQuery):
     if not is_staff(callback.from_user.id):
-        await callback.answer("⛔ Недостаточно прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
     try:
         tid = int(callback.data.split("_")[-1])
     except ValueError:
-        await callback.answer("Ошибка", show_alert=True)
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
         return
     ticket = TICKETS.get(tid)
     if not ticket:
-        await callback.answer("Обращение не найдено", show_alert=True)
+        await _fast_answer_cb(callback, "Обращение не найдено", show_alert=True)
         return
     target_user_id = ticket["user_id"]
     if target_user_id in BANNED_USERS:
-        await callback.answer("Пользователь заблокирован", show_alert=True)
+        await _fast_answer_cb(callback, "Пользователь заблокирован", show_alert=True)
         return
     await _set_order_status_and_notify(callback.bot, target_user_id, "⚙️ В работе")
-    await callback.answer("⚙️ Статус обновлен: В работе", show_alert=True)
+    await _fast_answer_cb(callback, "⚙️ Статус обновлен: В работе", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("tkt_done_"))
 async def cb_ticket_set_done(callback: CallbackQuery):
     if not is_staff(callback.from_user.id):
-        await callback.answer("⛔ Недостаточно прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
     try:
         tid = int(callback.data.split("_")[-1])
     except ValueError:
-        await callback.answer("Ошибка", show_alert=True)
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
         return
     ticket = TICKETS.get(tid)
     if not ticket:
-        await callback.answer("Обращение не найдено", show_alert=True)
+        await _fast_answer_cb(callback, "Обращение не найдено", show_alert=True)
         return
     target_user_id = ticket["user_id"]
     if target_user_id in BANNED_USERS:
-        await callback.answer("Пользователь заблокирован", show_alert=True)
+        await _fast_answer_cb(callback, "Пользователь заблокирован", show_alert=True)
         return
     await _set_order_status_and_notify(callback.bot, target_user_id, "✅ Выполнен")
-    await callback.answer("✅ Статус обновлен: Выполнен", show_alert=True)
+    await _fast_answer_cb(callback, "✅ Статус обновлен: Выполнен", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("order_msg_"))
 async def cb_order_message_client(callback: CallbackQuery, state: FSMContext):
     if not is_staff(callback.from_user.id):
-        await callback.answer("⛔ Недостаточно прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
     try:
         target_user_id = int(callback.data.split("_")[-1])
     except ValueError:
-        await callback.answer("Ошибка", show_alert=True)
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
         return
     await _enter_staff_mode(callback, state, StaffDirectForm.waiting_reply, "reply", target_user_id, tid=None)
 
@@ -3808,12 +3817,12 @@ async def cb_order_message_client(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data.startswith("order_bill_"))
 async def cb_order_bill_client(callback: CallbackQuery, state: FSMContext):
     if not is_staff(callback.from_user.id):
-        await callback.answer("⛔ Недостаточно прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
     try:
         target_user_id = int(callback.data.split("_")[-1])
     except ValueError:
-        await callback.answer("Ошибка", show_alert=True)
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
         return
     await _enter_staff_mode(callback, state, StaffDirectForm.waiting_bill, "bill", target_user_id, tid=None)
 
@@ -3821,12 +3830,12 @@ async def cb_order_bill_client(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data.startswith("order_replybill_"))
 async def cb_order_reply_and_bill_client(callback: CallbackQuery, state: FSMContext):
     if not is_staff(callback.from_user.id):
-        await callback.answer("⛔ Недостаточно прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
     try:
         target_user_id = int(callback.data.split("_")[-1])
     except ValueError:
-        await callback.answer("Ошибка", show_alert=True)
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
         return
     await _enter_staff_mode(callback, state, StaffDirectForm.waiting_reply_and_bill, "replybill", target_user_id, tid=None)
 
@@ -3834,7 +3843,7 @@ async def cb_order_reply_and_bill_client(callback: CallbackQuery, state: FSMCont
 @router.callback_query(F.data.startswith("order_work_"))
 async def cb_order_set_in_work(callback: CallbackQuery):
     if not is_staff(callback.from_user.id):
-        await callback.answer("⛔ Недостаточно прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
 
     parts = callback.data.split("_")
@@ -3842,11 +3851,11 @@ async def cb_order_set_in_work(callback: CallbackQuery):
         target_user_id = int(parts[2])
         order_idx = int(parts[3]) if len(parts) > 3 else None
     except (IndexError, ValueError):
-        await callback.answer("Ошибка", show_alert=True)
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
         return
 
     if target_user_id in BANNED_USERS:
-        await callback.answer("Пользователь заблокирован", show_alert=True)
+        await _fast_answer_cb(callback, "Пользователь заблокирован", show_alert=True)
         return
 
     await _set_order_status_and_notify(callback.bot, target_user_id, "⚙️ В работе", order_idx=order_idx)
@@ -3860,13 +3869,13 @@ async def cb_order_set_in_work(callback: CallbackQuery):
     except Exception:
         pass
 
-    await callback.answer("⚙️ Статус заказа обновлен: В работе", show_alert=True)
+    await _fast_answer_cb(callback, "⚙️ Статус заказа обновлен: В работе", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("order_done_"))
 async def cb_order_set_done(callback: CallbackQuery):
     if not is_staff(callback.from_user.id):
-        await callback.answer("⛔ Недостаточно прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
 
     parts = callback.data.split("_")
@@ -3874,11 +3883,11 @@ async def cb_order_set_done(callback: CallbackQuery):
         target_user_id = int(parts[2])
         order_idx = int(parts[3]) if len(parts) > 3 else None
     except (IndexError, ValueError):
-        await callback.answer("Ошибка", show_alert=True)
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
         return
 
     if target_user_id in BANNED_USERS:
-        await callback.answer("Пользователь заблокирован", show_alert=True)
+        await _fast_answer_cb(callback, "Пользователь заблокирован", show_alert=True)
         return
 
     await _set_order_status_and_notify(callback.bot, target_user_id, "✅ Выполнен", order_idx=order_idx)
@@ -3892,7 +3901,7 @@ async def cb_order_set_done(callback: CallbackQuery):
     except Exception:
         pass
 
-    await callback.answer("✅ Статус заказа обновлен: Выполнен", show_alert=True)
+    await _fast_answer_cb(callback, "✅ Статус заказа обновлен: Выполнен", show_alert=True)
 
 
 @router.message(StaffDirectForm.waiting_reply, F.text)
@@ -4311,7 +4320,7 @@ async def create_cryptobot_invoice(amount_usd: float, description: str):
     try:
         session = await get_http_session()
         async with session.post(
-            url, json=payload, headers=headers, timeout=ClientTimeout(total=4.0, connect=1.5)
+            url, json=payload, headers=headers, timeout=ClientTimeout(total=2.5, connect=1.0)
         ) as resp:
             if resp.status == 200:
                 data = await resp.json()
@@ -4332,7 +4341,7 @@ async def check_cryptobot_invoice_status(invoice_id: int) -> bool:
     try:
         session = await get_http_session()
         async with session.get(
-            url, params=params, headers=headers, timeout=ClientTimeout(total=4.0, connect=1.5)
+            url, params=params, headers=headers, timeout=ClientTimeout(total=2.5, connect=1.0)
         ) as resp:
             if resp.status == 200:
                 data = await resp.json()
@@ -4622,10 +4631,7 @@ async def cmd_reputation_msg(message: Message, state: FSMContext):
 
 @router.callback_query(F.data == "back_home")
 async def back_home(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     user_id = callback.from_user.id
     _cancel_abandoned_reminder(user_id)
     await show_main_menu(callback, state)
@@ -4633,10 +4639,7 @@ async def back_home(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "reputation")
 async def show_reputation(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     _touch_user_activity(callback.from_user.id, callback.from_user.username)
     completed, in_progress, new_requests = get_reputation_stats()
     text = (
@@ -4658,10 +4661,7 @@ async def show_reputation(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "my_orders")
 async def show_my_orders(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     user_id = callback.from_user.id
     _touch_user_activity(user_id, callback.from_user.username)
     orders = _get_client_paid_orders(user_id)
@@ -4694,10 +4694,7 @@ async def show_my_orders(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "contact_admin")
 async def contact_admin_info(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     _touch_user_activity(callback.from_user.id, callback.from_user.username)
     await state.set_state(SupportForm.reason)
     keyboard = InlineKeyboardMarkup(
@@ -4790,10 +4787,7 @@ async def process_support_photo(message: Message, state: FSMContext):
 
 @router.callback_query(SupportForm.photo, F.data == "skip_support_photo")
 async def skip_support_photo(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     data = await state.get_data()
     user = callback.from_user
     _touch_user_activity(user.id, user.username)
@@ -4832,10 +4826,7 @@ async def skip_support_photo(callback: CallbackQuery, state: FSMContext):
 # === КАТАЛОГ И ОФОРМЛЕНИЕ ЗАКАЗА ===
 @router.callback_query(F.data == "start_order")
 async def process_start_order(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     user_id = callback.from_user.id
     _cancel_abandoned_reminder(user_id)
     await state.update_data(nav_history=["service"])
@@ -4844,10 +4835,7 @@ async def process_start_order(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(OrderForm.service, F.data.startswith("srv_"))
 async def process_service(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     parts = callback.data.split("_")
     price = int(parts[-1])
     service_name = " ".join(parts[1:-1]).replace("_", " ")
@@ -4997,10 +4985,7 @@ async def process_special_task(message: Message, state: FSMContext):
 
 @router.callback_query(OrderForm.country, F.data.startswith("country_"))
 async def process_country(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     c_code = callback.data.split("_")[1]
     names = {
         "Russia": "Россия",
@@ -5109,19 +5094,13 @@ async def process_photo(message: Message, state: FSMContext):
 
 @router.callback_query(OrderForm.photos, F.data == "finish_photos")
 async def finish_photos(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     await _show_urgency_step(callback, state, record_history=True)
 
 
 @router.callback_query(OrderForm.urgency, F.data.startswith("urg_"))
 async def process_urgency(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     parts = callback.data.split("_")
     urg_price = int(parts[2])
     urg_map = {
@@ -5136,10 +5115,7 @@ async def process_urgency(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "submit_special_order")
 async def process_special_order_submit(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     user = callback.from_user
     user_id = user.id
     data = await state.get_data()
@@ -5226,10 +5202,7 @@ async def process_special_order_submit(callback: CallbackQuery, state: FSMContex
 
 @router.callback_query(F.data == "go_to_payment")
 async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     user_id = callback.from_user.id
     await state.set_state(OrderForm.payment)
     await _push_nav_step(state, "payment")
@@ -5340,10 +5313,7 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
 # === ОПЛАТА TELEGRAM STARS (XTR) — БЕЗ ЛИМИТА ПО СУММЕ, ПРИВЯЗКА К ВЫВОДУ ===
 @router.callback_query(F.data == "pay_stars")
 async def process_pay_stars(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     user_id = callback.from_user.id
     _track_user_step(user_id, "payment_method", callback.from_user.username)
     await state.update_data(payment_method="stars")
@@ -5485,10 +5455,7 @@ async def process_successful_payment(message: Message, state: FSMContext):
 
 @router.callback_query(F.data == "pay_card_option")
 async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     user_id = callback.from_user.id
     _track_user_step(user_id, "payment_method", callback.from_user.username)
     await state.update_data(payment_method="card")
@@ -5576,17 +5543,12 @@ async def process_payment_help_manager(callback: CallbackQuery, state: FSMContex
         body_text=body,
         extra_data=data,
     )
-    await callback.answer(
-        "✅ Менеджер уведомлен, скоро свяжется с вами.", show_alert=True
-    )
+    await _fast_answer_cb(callback, "✅ Менеджер уведомлен, скоро свяжется с вами.", show_alert=True)
 
 
 @router.callback_query(F.data == "pay_cryptobot")
 async def process_pay_cryptobot(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     user_id = callback.from_user.id
     _track_user_step(user_id, "payment_method", callback.from_user.username)
     data, _, _, _, total_price, service_name = await get_payment_context(
@@ -5601,7 +5563,7 @@ async def process_pay_cryptobot(callback: CallbackQuery, state: FSMContext):
 
     pay_url, inv_id = await create_cryptobot_invoice(float(total_price), "Оплата услуг")
     if not pay_url:
-        await callback.answer("❌ Сервис недоступен.", show_alert=True)
+        await _fast_answer_cb(callback, "❌ Сервис недоступен.", show_alert=True)
         return
 
     await state.update_data(invoice_id=inv_id)
@@ -5658,15 +5620,10 @@ async def process_cryptobot_check(callback: CallbackQuery, state: FSMContext):
 
     is_paid = await check_cryptobot_invoice_status(inv_id)
     if not is_paid:
-        await callback.answer(
-            "⏳ Платеж еще не поступил. Попробуйте через минуту.", show_alert=True
-        )
+        await _fast_answer_cb(callback, "⏳ Платеж еще не поступил. Попробуйте через минуту.", show_alert=True)
         return
 
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     user = callback.from_user
     _cancel_abandoned_reminder(user.id)
     _clear_back_after_service_flags(user.id)
@@ -5738,28 +5695,19 @@ async def process_cryptobot_check(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "crypto_expert")
 async def process_crypto_expert(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     await process_go_to_payment(callback, state)
 
 
 @router.callback_query(F.data.startswith("pay_crypto_"))
 async def process_pay_crypto(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     await process_go_to_payment(callback, state)
 
 
 @router.callback_query(F.data == "ask_for_receipt")
 async def ask_for_receipt(callback: CallbackQuery, state: FSMContext):
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    await _fast_answer_cb(callback)
     user_id = callback.from_user.id
     _track_user_step(user_id, "receipt", callback.from_user.username)
     data = await state.get_data()
@@ -6062,7 +6010,11 @@ async def main():
     await init_db()
     bot = Bot(token=BOT_TOKEN)
     BOT_INSTANCE = bot
-    HTTP_SESSION = ClientSession(timeout=ClientTimeout(total=3.0, connect=1.2))
+    connector = TCPConnector(limit=64, limit_per_host=20, ttl_dns_cache=300)
+    HTTP_SESSION = ClientSession(
+        connector=connector,
+        timeout=ClientTimeout(total=2.5, connect=1.0),
+    )
     dp = Dispatcher()
     dp.include_router(router)
 
@@ -6077,6 +6029,7 @@ async def main():
         logger.warning(f"Не удалось установить команды: {e}")
 
     await restore_abandoned_reminders(bot)
+    asyncio.create_task(warmup_banners(bot))
     asyncio.create_task(start_web_server())
     asyncio.create_task(scheduled_broadcast(bot))
     await bot.delete_webhook(drop_pending_updates=True)
@@ -6085,10 +6038,10 @@ async def main():
         while True:
             try:
                 logger.info("Запуск поллинга бота...")
-                await dp.start_polling(bot)
+                await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
             except Exception as e:
-                logger.error(f"Ошибка поллинга: {e}. Переподключение через 2 секунды...")
-                await asyncio.sleep(2)
+                logger.error(f"Ошибка поллинга: {e}. Переподключение через 1 секунду...")
+                await asyncio.sleep(1)
     finally:
         if HTTP_SESSION and not HTTP_SESSION.closed:
             await HTTP_SESSION.close()
