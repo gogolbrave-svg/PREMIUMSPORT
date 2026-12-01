@@ -177,17 +177,42 @@ STEP_RANKS = {
     "paid": 12,
 }
 
+# === ДИЗАЙНЕРСКИЙ ПРОГРЕСС-БАР НА ШАГАХ ЗАКАЗА ===
+def _build_step_header(step_num: str, title: str, filled_blocks: int, pct: int) -> str:
+    total_blocks = 14
+    filled = max(1, min(total_blocks, filled_blocks))
+    bar = "▰" * filled + "▱" * (total_blocks - filled)
+    return (
+        f"◈ <b>ЭТАП {step_num} / 07 · {title}</b>\n"
+        f"<code>{bar}</code> <b>{pct}%</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━"
+    )
+
+
 ORDER_STEP_BADGES = {
-    "service": "🟢 Шаг 1/7",
-    "debt_info": "🟢 Шаг 1.1/7",
-    "debt_wallet": "🟢 Шаг 1.2/7",
-    "special_task": "🟢 Шаг 1.1/7",
-    "country": "🟢 Шаг 2/7",
-    "target_location": "🟢 Шаг 3/7",
-    "target_data": "🟢 Шаг 4/7",
-    "photos": "🟢 Шаг 5/7",
-    "urgency": "🟢 Шаг 6/7",
-    "summary": "🟢 Шаг 7/7",
+    "service": _build_step_header("01", "ВЫБОР УСЛУГИ", 2, 14),
+    "debt_info": _build_step_header("01.1", "ДЕТАЛИ ДОЛГА", 3, 20),
+    "debt_wallet": _build_step_header("01.2", "КОШЕЛЁК ВОЗВРАТА", 3, 24),
+    "special_task": _build_step_header("01.1", "ОПИСАНИЕ ЗАДАЧИ", 3, 22),
+    "country": _build_step_header("02", "ВЫБОР СТРАНЫ", 4, 29),
+    "target_location": _build_step_header("03", "ЛОКАЦИЯ ЦЕЛИ", 6, 43),
+    "target_data": _build_step_header("04", "ДАННЫЕ ЦЕЛИ", 8, 57),
+    "photos": _build_step_header("05", "ФОТО МАТЕРИАЛЫ", 10, 71),
+    "urgency": _build_step_header("06", "СРОЧНОСТЬ", 12, 86),
+    "summary": _build_step_header("07", "ПОДТВЕРЖДЕНИЕ", 14, 100),
+}
+
+STEP_ANIMATION_FRAMES = {
+    "service": "⚡ <i>Загрузка каталога...</i>\n<code>▰▰▱▱▱▱▱▱▱▱▱▱▱▱</code> <b>14%</b>",
+    "debt_info": "⚡ <i>Подготовка формы...</i>\n<code>▰▰▰▱▱▱▱▱▱▱▱▱▱▱</code> <b>20%</b>",
+    "debt_wallet": "⚡ <i>Переход к реквизитам...</i>\n<code>▰▰▰▱▱▱▱▱▱▱▱▱▱▱</code> <b>24%</b>",
+    "special_task": "⚡ <i>Подготовка формы...</i>\n<code>▰▰▰▱▱▱▱▱▱▱▱▱▱▱</code> <b>22%</b>",
+    "country": "⚡ <i>Синхронизация региона...</i>\n<code>▰▰▰▰▱▱▱▱▱▱▱▱▱▱</code> <b>29%</b>",
+    "target_location": "⚡ <i>Фиксация региона...</i>\n<code>▰▰▰▰▰▰▱▱▱▱▱▱▱▱</code> <b>43%</b>",
+    "target_data": "⚡ <i>Сохранение локации...</i>\n<code>▰▰▰▰▰▰▰▰▱▱▱▱▱▱</code> <b>57%</b>",
+    "photos": "⚡ <i>Обработка данных...</i>\n<code>▰▰▰▰▰▰▰▰▰▰▱▱▱▱</code> <b>71%</b>",
+    "urgency": "⚡ <i>Переход к срочности...</i>\n<code>▰▰▰▰▰▰▰▰▰▰▰▰▱▱</code> <b>86%</b>",
+    "summary": "⚡ <i>Формирование расчёта...</i>\n<code>▰▰▰▰▰▰▰▰▰▰▰▰▰▰</code> <b>100%</b>",
 }
 
 
@@ -1828,9 +1853,9 @@ def build_catalog_keyboard() -> InlineKeyboardMarkup:
 # === РАСЧЕТ РЕПУТАЦИИ ===
 def get_reputation_stats():
     current_date = datetime.date.today()
-    base_date = datetime.date(2026, 11, 1)
+    base_date = datetime.date(2026, 12, 1)
     days_passed = max(0, (current_date - base_date).days)
-    completed = 5173 + days_passed * 312
+    completed = 5146 + days_passed * 312
     rng = random.Random(current_date.toordinal())
     in_progress = rng.randint(101, 199)
     new_requests = rng.randint(233, 312)
@@ -1848,13 +1873,14 @@ def get_banner_path(banner_name: str):
     return None
 
 
-# === УНИВЕРСАЛЬНАЯ ФУНКЦИЯ ЦЕЛЬНОГО ОБНОВЛЕНИЯ БАННЕРОВ (С КЕШИРОВАНИЕМ FILE_ID) ===
+# === УНИВЕРСАЛЬНАЯ ФУНКЦИЯ ЦЕЛЬНОГО ОБНОВЛЕНИЯ БАННЕРОВ (С КЕШИРОВАНИЕМ FILE_ID И АНИМАЦИЕЙ ПЕРЕХОДА) ===
 async def render_step(
     event: Message | CallbackQuery,
     state: FSMContext,
     banner_name: str,
     text: str,
     reply_markup: InlineKeyboardMarkup,
+    anim_frame: str | None = None,
 ):
     if isinstance(event, CallbackQuery):
         try:
@@ -1880,6 +1906,16 @@ async def render_step(
 
     if isinstance(event, CallbackQuery):
         msg = event.message
+        if anim_frame:
+            try:
+                if msg.photo:
+                    await msg.edit_caption(caption=anim_frame, parse_mode="HTML")
+                else:
+                    await msg.edit_text(text=anim_frame, parse_mode="HTML")
+                await asyncio.sleep(0.18)
+            except Exception:
+                pass
+
         if photo_source:
             try:
                 if msg.photo:
@@ -1944,6 +1980,27 @@ async def render_step(
             pass
 
         if bot_msg_id:
+            if anim_frame:
+                try:
+                    await bot.edit_message_caption(
+                        chat_id=chat_id,
+                        message_id=bot_msg_id,
+                        caption=anim_frame,
+                        parse_mode="HTML",
+                    )
+                    await asyncio.sleep(0.18)
+                except Exception:
+                    try:
+                        await bot.edit_message_text(
+                            chat_id=chat_id,
+                            message_id=bot_msg_id,
+                            text=anim_frame,
+                            parse_mode="HTML",
+                        )
+                        await asyncio.sleep(0.18)
+                    except Exception:
+                        pass
+
             try:
                 if photo_source:
                     sent_msg = await bot.edit_message_media(
@@ -2063,10 +2120,17 @@ async def _show_catalog_step(
     if record_history:
         await _push_nav_step(state, "service")
     text = (
-        f"{ORDER_STEP_BADGES['service']}\n"
+        f"{ORDER_STEP_BADGES['service']}\n\n"
         "🛒 <b>Каталог услуг</b>\n\nВыберите подходящий вариант из списка ниже:"
     )
-    await render_step(event, state, "catalog.jpg", text, build_catalog_keyboard())
+    await render_step(
+        event,
+        state,
+        "catalog.jpg",
+        text,
+        build_catalog_keyboard(),
+        anim_frame=STEP_ANIMATION_FRAMES["service"],
+    )
 
 
 async def _show_debt_info_step(
@@ -2086,12 +2150,19 @@ async def _show_debt_info_step(
     )
     prev_val = f"\n\n<i>Ранее введено:</i> <code>{data['debt_info']}</code>" if data.get("debt_info") else ""
     text = (
-        f"{ORDER_STEP_BADGES['debt_info']}\n"
+        f"{ORDER_STEP_BADGES['debt_info']}\n\n"
         "💸 <b>Вернуть долг</b>\n\n"
         "Укажите информацию о долге: какая сумма долга, данные должника и т.д.:"
         f"{prev_val}"
     )
-    await render_step(event, state, "catalog.jpg", text, keyboard)
+    await render_step(
+        event,
+        state,
+        "catalog.jpg",
+        text,
+        keyboard,
+        anim_frame=STEP_ANIMATION_FRAMES["debt_info"],
+    )
 
 
 async def _show_debt_wallet_step(
@@ -2111,13 +2182,20 @@ async def _show_debt_wallet_step(
     )
     prev_val = f"\n\n<i>Ранее введено:</i> <code>{data['debt_wallet']}</code>" if data.get("debt_wallet") else ""
     text = (
-        f"{ORDER_STEP_BADGES['debt_wallet']}\n"
+        f"{ORDER_STEP_BADGES['debt_wallet']}\n\n"
         "💸 <b>Вернуть долг</b>\n\n"
         "Теперь укажите свой криптокошелек <b>USDT (TRC-20 / BEP-20)</b> или"
         " <b>TON</b>, чтобы получить назад деньги с должника:"
         f"{prev_val}"
     )
-    await render_step(event, state, "catalog.jpg", text, keyboard)
+    await render_step(
+        event,
+        state,
+        "catalog.jpg",
+        text,
+        keyboard,
+        anim_frame=STEP_ANIMATION_FRAMES["debt_wallet"],
+    )
 
 
 async def _show_special_task_step(
@@ -2137,13 +2215,20 @@ async def _show_special_task_step(
     )
     prev_val = f"\n\n<i>Ранее введено:</i> <code>{data['special_task']}</code>" if data.get("special_task") else ""
     text = (
-        f"{ORDER_STEP_BADGES['special_task']}\n"
+        f"{ORDER_STEP_BADGES['special_task']}\n\n"
         "🎯 <b>Особый заказ</b>\n\n"
         "Опишите вашу задачу, что нужно будет сделать (с вами свяжется менеджер"
         " для расчета стоимости):"
         f"{prev_val}"
     )
-    await render_step(event, state, "catalog.jpg", text, keyboard)
+    await render_step(
+        event,
+        state,
+        "catalog.jpg",
+        text,
+        keyboard,
+        anim_frame=STEP_ANIMATION_FRAMES["special_task"],
+    )
 
 
 async def _show_target_location_step(
@@ -2164,13 +2249,20 @@ async def _show_target_location_step(
     )
     prev_val = f"\n\n<i>Ранее введено:</i> <code>{data['target_location']}</code>" if data.get("target_location") else ""
     text = (
-        f"{ORDER_STEP_BADGES['target_location']}\n"
+        f"{ORDER_STEP_BADGES['target_location']}\n\n"
         f"📍 Страна: <b>{selected}</b>\n\n"
         "🏢 <b>Локация цели</b>\n"
         "Укажите город, адрес, дом или квартиру следующим сообщением:"
         f"{prev_val}"
     )
-    await render_step(event, state, "location.jpg", text, keyboard)
+    await render_step(
+        event,
+        state,
+        "location.jpg",
+        text,
+        keyboard,
+        anim_frame=STEP_ANIMATION_FRAMES["target_location"],
+    )
 
 
 async def _show_target_data_step(
@@ -2190,13 +2282,20 @@ async def _show_target_data_step(
     )
     prev_val = f"\n\n<i>Ранее введено:</i> <code>{data['target_data']}</code>" if data.get("target_data") else ""
     text = (
-        f"{ORDER_STEP_BADGES['target_data']}\n"
+        f"{ORDER_STEP_BADGES['target_data']}\n\n"
         "🪪 <b>Данные цели</b>\n\n"
         "Укажите ФИО или другую информацию о цели (если неизвестно, напишите"
         " «неизвестно»):"
         f"{prev_val}"
     )
-    await render_step(event, state, "target_data.jpg", text, keyboard)
+    await render_step(
+        event,
+        state,
+        "target_data.jpg",
+        text,
+        keyboard,
+        anim_frame=STEP_ANIMATION_FRAMES["target_data"],
+    )
 
 
 async def _show_photos_step(
@@ -2226,7 +2325,7 @@ async def _show_photos_step(
             ]
         )
         text = (
-            f"{ORDER_STEP_BADGES['photos']}\n"
+            f"{ORDER_STEP_BADGES['photos']}\n\n"
             f"📸 Фото ({len(photos)}/3) сохранены. Можете прикрепить еще или"
             " завершить:"
         )
@@ -2248,10 +2347,17 @@ async def _show_photos_step(
             ]
         )
         text = (
-            f"{ORDER_STEP_BADGES['photos']}\n"
+            f"{ORDER_STEP_BADGES['photos']}\n\n"
             "📸 Прикрепите фото цели (до 3 шт.) или нажмите кнопку пропуска:"
         )
-    await render_step(event, state, "photos.jpg", text, keyboard)
+    await render_step(
+        event,
+        state,
+        "photos.jpg",
+        text,
+        keyboard,
+        anim_frame=STEP_ANIMATION_FRAMES["photos"] if record_history else None,
+    )
 
 
 async def _show_urgency_step(
@@ -2292,8 +2398,15 @@ async def _show_urgency_step(
             ],
         ]
     )
-    text = f"{ORDER_STEP_BADGES['urgency']}\n⏱ <b>Срочность выполнения</b>\n\nВыберите желаемый вариант:"
-    await render_step(event, state, "urgency.jpg", text, keyboard)
+    text = f"{ORDER_STEP_BADGES['urgency']}\n\n⏱ <b>Срочность выполнения</b>\n\nВыберите желаемый вариант:"
+    await render_step(
+        event,
+        state,
+        "urgency.jpg",
+        text,
+        keyboard,
+        anim_frame=STEP_ANIMATION_FRAMES["urgency"],
+    )
 
 
 async def _show_summary_step(
@@ -2351,7 +2464,7 @@ async def _show_summary_step(
     action_callback = "submit_special_order" if is_special else "go_to_payment"
 
     summary_text = (
-        f"{ORDER_STEP_BADGES['summary']}\n"
+        f"{ORDER_STEP_BADGES['summary']}\n\n"
         "✨ <b>Сводка заказа:</b>\n\n"
         f"• Услуга: <b>{data.get('service_name')}</b>\n"
         f"• Срочность: {urgency}\n"
@@ -2374,7 +2487,14 @@ async def _show_summary_step(
             ],
         ]
     )
-    await render_step(event, state, "summary.jpg", summary_text, keyboard)
+    await render_step(
+        event,
+        state,
+        "summary.jpg",
+        summary_text,
+        keyboard,
+        anim_frame=STEP_ANIMATION_FRAMES["summary"],
+    )
 
 
 async def _navigate_to_step_key(
@@ -4746,7 +4866,7 @@ async def show_country_selection(
 
     price_str = f"{price}$" if price > 0 else "Расчет менеджера"
     text = (
-        f"{ORDER_STEP_BADGES['country']}\n"
+        f"{ORDER_STEP_BADGES['country']}\n\n"
         f"🎯 Выбрано: <b>{service_name}</b> ({price_str})\n\n🌍 <b>Страна"
         " вашей цели</b>\n\nВыберите страну из списка:"
     )
@@ -4756,6 +4876,7 @@ async def show_country_selection(
         "country.jpg",
         text,
         InlineKeyboardMarkup(inline_keyboard=kb_rows),
+        anim_frame=STEP_ANIMATION_FRAMES["country"],
     )
 
 
