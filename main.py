@@ -5374,8 +5374,7 @@ async def process_pay_stars(callback: CallbackQuery, state: FSMContext):
             chat_id=user_id,
             title=f"Оплата заказа: {service_name}"[:32],
             description=(
-                f"Услуга: {service_name} | Страна: {country} | "
-                f"К выводу: {_format_num(amount_usd)}$ ({stars_amount} ⭐️)"
+                f"Сумма к оплате: {stars_amount} ⭐️ ({_format_num(amount_usd)}$)"
             )[:255],
             payload=payload_str,
             provider_token="",
