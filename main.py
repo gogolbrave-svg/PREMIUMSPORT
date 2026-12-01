@@ -722,9 +722,9 @@ async def _issue_bill_to_client(
 
     bill_text = (
         "⏳ <b>Оплата заказа</b>\n"
-        "👇 <b>Выберите способ оплаты ниже:</b>\n\n"
+        "<b>Выберите способ оплаты ниже:</b>\n\n"
         f"🧾 <b>Счет на {service_name}</b>\n"
-        f"💳 <b>Способ оплаты ({country})</b>\n"
+        f"💳 <b>Оплата заказа ({country})</b>\n"
         f"{sum_line}"
     )
 
