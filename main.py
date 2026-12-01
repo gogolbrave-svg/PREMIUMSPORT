@@ -2119,7 +2119,7 @@ async def show_main_menu(event: Message | CallbackQuery, state: FSMContext):
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="🛒 Заказать", callback_data="start_order", style="danger"
+                    text="⚔️ Заказать", callback_data="start_order", style="danger"
                 )
             ],
             [
@@ -2136,7 +2136,7 @@ async def show_main_menu(event: Message | CallbackQuery, state: FSMContext):
             ],
             [
                 InlineKeyboardButton(
-                    text="💬 Поддержка",
+                    text="👨‍💻 Поддержка",
                     callback_data="contact_admin",
                     style="danger",
                 )
