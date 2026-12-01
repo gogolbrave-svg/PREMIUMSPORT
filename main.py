@@ -183,11 +183,6 @@ STEP_RANKS = {
 }
 
 
-def _step_indicator(current: int, total: int = 7) -> str:
-    filled = max(1, min(current, total))
-    return "🟩" * filled + "⬜" * (total - filled)
-
-
 async def _push_nav_step(state: FSMContext, step_name: str):
     data = await state.get_data()
     history = list(data.get("nav_history") or [])
@@ -761,7 +756,7 @@ async def _issue_bill_to_client(
 
     bill_text = (
         "⏳ <b>Оплата заказа</b>\n"
-        "👇 <b>Выберите способ оплаты ниже:</b>\n\n"
+        "Время на завершение: <b><u>20:00</u></b>\n\n"
         f"🧾 <b>Счет на {service_name}</b>\n"
         f"💳 <b>Способ оплаты ({country})</b>\n"
         f"{sum_line}"
@@ -1213,7 +1208,7 @@ async def init_db():
 
         CARD_DETAILS.clear()
         for row in await conn.fetch(
-            "SELECT details, bank, country, frozen_until FROM card_details ORDER BY id DESC"
+            "SELECT details, bank, country, frozen_until FROM card_details ORDER BY id ASC"
         ):
             CARD_DETAILS.append({
                 "details": row["details"],
@@ -1602,7 +1597,7 @@ def normalize_crypto_key(raw_network: str):
 
 
 # === ФУНКЦИЯ ЧЕРЕДОВАНИЯ РЕКВИЗИТОВ ===
-def get_active_cards_for_country(country: str) -> list[dict]:
+def get_next_card(country: str):
     now = datetime.datetime.now()
     active = []
     for card in CARD_DETAILS:
@@ -1619,15 +1614,7 @@ def get_active_cards_for_country(country: str) -> list[dict]:
                     None,
                 ))
             active.append(card)
-    return active
 
-
-def has_active_card(country: str) -> bool:
-    return bool(get_active_cards_for_country(country))
-
-
-def get_next_card(country: str):
-    active = get_active_cards_for_country(country)
     if not active:
         return None
 
@@ -1677,51 +1664,57 @@ async def get_exchange_rate(target_currency: str) -> float:
 
 
 def build_payment_keyboard(country: str, back_callback: str = "go_to_payment") -> InlineKeyboardMarkup:
-    rows = []
-    if has_active_card(country):
-        rows.append([
-            InlineKeyboardButton(
-                text="💳 Оплата картой",
-                callback_data="pay_card_option",
-                style="danger",
-            )
-        ])
-    rows.extend([
-        [
-            InlineKeyboardButton(
-                text="⭐️ Оплата звёздами (Telegram Stars)",
-                callback_data="pay_stars",
-                style="primary",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="🤖 CryptoBot (без комиссии)",
-                callback_data="pay_cryptobot",
-                style="primary",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="🎟 Промокод",
-                callback_data="promo_code_entry",
-                style="primary",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="💬 Нужна помощь",
-                callback_data="payment_help_manager",
-                style="primary",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="⬅️ Назад", callback_data=back_callback, style="danger"
-            )
-        ],
-    ])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="💳 Оплата картой",
+                    callback_data="pay_card_option",
+                    style="danger",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🤖 CryptoBot (без комиссии)",
+                    callback_data="pay_cryptobot",
+                    style="primary",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🪙 Криптовалюта",
+                    callback_data="crypto_expert",
+                    style="danger",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⭐️ Telegram Stars",
+                    callback_data="pay_stars",
+                    style="primary",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🎟 Промокод",
+                    callback_data="promo_code_entry",
+                    style="primary",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="💬 Нужна помощь",
+                    callback_data="payment_help_manager",
+                    style="primary",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Назад", callback_data=back_callback, style="danger"
+                )
+            ],
+        ]
+    )
 
 
 async def get_payment_context(user_id: int, state: FSMContext):
@@ -1909,12 +1902,12 @@ def build_catalog_keyboard() -> InlineKeyboardMarkup:
 # === РАСЧЕТ РЕПУТАЦИИ ===
 def get_reputation_stats():
     current_date = datetime.date.today()
-    base_date = datetime.date(2026, 12, 1)
+    base_date = datetime.date.today()
     days_passed = max(0, (current_date - base_date).days)
     completed = 5173 + days_passed * 312
     rng = random.Random(current_date.toordinal())
-    in_progress = rng.randint(101, 199)
-    new_requests = rng.randint(233, 312)
+    in_progress = rng.randint(175, 225)
+    new_requests = rng.randint(256, 409)
     return completed, in_progress, new_requests
 
 
@@ -2109,7 +2102,7 @@ async def show_main_menu(event: Message | CallbackQuery, state: FSMContext):
                     style="primary",
                 ),
                 InlineKeyboardButton(
-                    text="🛡️ Гарантия",
+                    text="📊 Репутация",
                     callback_data="reputation",
                     style="primary",
                 ),
@@ -2146,7 +2139,6 @@ async def _show_catalog_step(
     if record_history:
         await _push_nav_step(state, "service")
     text = (
-        f"{_step_indicator(1)}\n"
         "🛒 <b>Каталог услуг</b>\n\nВыберите подходящий вариант из списка ниже:"
     )
     await render_step(event, state, "catalog.jpg", text, build_catalog_keyboard())
@@ -2169,7 +2161,6 @@ async def _show_debt_info_step(
     )
     prev_val = f"\n\n<i>Ранее введено:</i> <code>{data['debt_info']}</code>" if data.get("debt_info") else ""
     text = (
-        f"{_step_indicator(2)}\n"
         "💸 <b>Вернуть долг</b>\n\n"
         "Укажите информацию о долге: какая сумма долга, данные должника и т.д.:"
         f"{prev_val}"
@@ -2194,7 +2185,6 @@ async def _show_debt_wallet_step(
     )
     prev_val = f"\n\n<i>Ранее введено:</i> <code>{data['debt_wallet']}</code>" if data.get("debt_wallet") else ""
     text = (
-        f"{_step_indicator(2)}\n"
         "💸 <b>Вернуть долг</b>\n\n"
         "Теперь укажите свой криптокошелек <b>USDT (TRC-20 / BEP-20)</b> или"
         " <b>TON</b>, чтобы получить назад деньги с должника:"
@@ -2220,7 +2210,6 @@ async def _show_special_task_step(
     )
     prev_val = f"\n\n<i>Ранее введено:</i> <code>{data['special_task']}</code>" if data.get("special_task") else ""
     text = (
-        f"{_step_indicator(2)}\n"
         "🎯 <b>Особый заказ</b>\n\n"
         "Опишите вашу задачу, что нужно будет сделать (с вами свяжется менеджер"
         " для расчета стоимости):"
@@ -2247,7 +2236,6 @@ async def _show_target_location_step(
     )
     prev_val = f"\n\n<i>Ранее введено:</i> <code>{data['target_location']}</code>" if data.get("target_location") else ""
     text = (
-        f"{_step_indicator(3)}\n"
         f"📍 Страна: <b>{selected}</b>\n\n"
         "🏢 <b>Локация цели</b>\n"
         "Укажите город, адрес, дом или квартиру следующим сообщением:"
@@ -2273,7 +2261,6 @@ async def _show_target_data_step(
     )
     prev_val = f"\n\n<i>Ранее введено:</i> <code>{data['target_data']}</code>" if data.get("target_data") else ""
     text = (
-        f"{_step_indicator(4)}\n"
         "🪪 <b>Данные цели</b>\n\n"
         "Укажите ФИО или другую информацию о цели (если неизвестно, напишите"
         " «неизвестно»):"
@@ -2309,7 +2296,6 @@ async def _show_photos_step(
             ]
         )
         text = (
-            f"{_step_indicator(5)}\n"
             f"📸 Фото ({len(photos)}/3) сохранены. Можете прикрепить еще или"
             " завершить:"
         )
@@ -2331,7 +2317,6 @@ async def _show_photos_step(
             ]
         )
         text = (
-            f"{_step_indicator(5)}\n"
             "📸 Прикрепите фото цели (до 3 шт.) или нажмите кнопку пропуска:"
         )
     await render_step(event, state, "photos.jpg", text, keyboard)
@@ -2375,7 +2360,7 @@ async def _show_urgency_step(
             ],
         ]
     )
-    text = f"{_step_indicator(6)}\n⏱ <b>Срочность выполнения</b>\n\nВыберите желаемый вариант:"
+    text = "⏱ <b>Срочность выполнения</b>\n\nВыберите желаемый вариант:"
     await render_step(event, state, "urgency.jpg", text, keyboard)
 
 
@@ -2434,7 +2419,6 @@ async def _show_summary_step(
     action_callback = "submit_special_order" if is_special else "go_to_payment"
 
     summary_text = (
-        f"{_step_indicator(7)}\n"
         "✨ <b>Сводка заказа:</b>\n\n"
         f"• Услуга: <b>{data.get('service_name')}</b>\n"
         f"• Срочность: {urgency}\n"
@@ -4063,7 +4047,8 @@ async def cmd_add_card(message: Message):
     if len(args) < 2:
         await message.reply(
             "❌ Использование:\n"
-            "• Карта: `/add <реквизиты> <Банк> <Страна>`",
+            "• Карта: `/add +783839293 ОзонБанк Россия`\n"
+            "• Крипта: `/add TYd1ekJgTHnFfgAVYXsi7689GaG5oZN3Xe USDT TRC-20`",
             parse_mode="Markdown",
         )
         return
@@ -4071,22 +4056,34 @@ async def cmd_add_card(message: Message):
     raw_arg = args[1].strip()
     parts = raw_arg.split()
 
+    if len(parts) >= 2:
+        address = parts[0]
+        net_part = " ".join(parts[1:])
+        net_key = normalize_crypto_key(net_part)
+        if net_key:
+            CRYPTO_DETAILS.setdefault(net_key, []).append(address)
+            queue_db(("crypto_add", net_key, address))
+            net_name = CRYPTO_NETWORKS[net_key]["name"]
+            total_in_net = len(CRYPTO_DETAILS[net_key])
+            await message.reply(
+                f"✅ Криптореквизиты добавлены в список ({total_in_net} шт.)!\n"
+                f"🪙 <b>{net_name}</b>\n<code>{address}</code>",
+                parse_mode="HTML",
+            )
+            return
+
     if len(parts) < 3:
         await message.reply("❌ Неверный формат.")
         return
     country = parts[-1]
     bank = parts[-2]
     details = " ".join(parts[:-2])
-    CARD_DETAILS.insert(
-        0,
-        {
-            "details": details,
-            "bank": bank,
-            "country": country,
-            "frozen_until": None,
-        },
-    )
-    CARD_POINTERS[country] = 0
+    CARD_DETAILS.append({
+        "details": details,
+        "bank": bank,
+        "country": country,
+        "frozen_until": None,
+    })
     queue_db(("card_add", details, bank, country))
     await message.reply(
         f"✅ Реквизиты добавлены!\n🌍 {country} | 🏦 {bank}\n<code>{details}</code>",
@@ -4103,13 +4100,51 @@ async def cmd_delete_card(message: Message):
     if len(args) < 2:
         await message.reply(
             "❌ Использование:\n"
-            "• Карта: `/delete <реквизиты> <Банк> <Страна>`",
+            "• Карта: `/delete <реквизиты> <Банк> <Страна>`\n"
+            "• Крипта: `/delete <USDT TRC-20 / USDT TON / BEP-20 / BTC>` или"
+            " `/delete <адрес> <USDT TRC-20>`",
             parse_mode="Markdown",
         )
         return
 
     raw_arg = args[1].strip()
+    net_key = normalize_crypto_key(raw_arg)
+    if net_key:
+        if net_key in CRYPTO_DETAILS and CRYPTO_DETAILS[net_key]:
+            CRYPTO_DETAILS.pop(net_key, None)
+            CRYPTO_POINTERS.pop(net_key, None)
+            queue_db(("crypto_delete", net_key))
+            await message.reply(
+                f"✅ Все криптореквизиты для <b>{CRYPTO_NETWORKS[net_key]['name']}</b>"
+                " удалены.",
+                parse_mode="HTML",
+            )
+        else:
+            await message.reply("❌ Криптореквизиты для этой сети не найдены.")
+        return
+
     parts = raw_arg.split()
+    if len(parts) >= 2:
+        addr_candidate = parts[0]
+        net_candidate_key = normalize_crypto_key(" ".join(parts[1:]))
+        if net_candidate_key:
+            addrs = CRYPTO_DETAILS.get(net_candidate_key) or []
+            if addr_candidate in addrs:
+                CRYPTO_DETAILS[net_candidate_key] = [
+                    a for a in addrs if a != addr_candidate
+                ]
+                if not CRYPTO_DETAILS[net_candidate_key]:
+                    CRYPTO_DETAILS.pop(net_candidate_key, None)
+                    CRYPTO_POINTERS.pop(net_candidate_key, None)
+                queue_db(("crypto_delete_addr", net_candidate_key, addr_candidate))
+                await message.reply(
+                    f"✅ Кошелек <code>{addr_candidate}</code> удален из"
+                    f" <b>{CRYPTO_NETWORKS[net_candidate_key]['name']}</b>.",
+                    parse_mode="HTML",
+                )
+            else:
+                await message.reply("❌ Указанный криптокошелек не найден в списке.")
+            return
 
     if len(parts) < 3:
         await message.reply("❌ Неверный формат.")
@@ -4196,12 +4231,19 @@ async def cmd_list_details(message: Message):
                 ))
             active_cards.append(card)
 
+    active_crypto = []
+    for net_key, addresses in CRYPTO_DETAILS.items():
+        net_name = CRYPTO_NETWORKS.get(net_key, {}).get("name", net_key.upper())
+        for addr in addresses:
+            active_crypto.append((net_name, addr))
+
     active_users_count = len([u for u in KNOWN_USERS if u not in BANNED_USERS])
     active_bills_count = len([u for u in USER_BILLS if u not in BANNED_USERS])
 
     lines = [
         "📊 <b>Сводка реквизитов и показателей</b>",
         f"• Активных карт/переводов: <b>{len(active_cards)}</b> | Зафрижено: <b>{len(frozen_cards)}</b>",
+        f"• Активных криптокошельков: <b>{len(active_crypto)}</b>",
         f"• Пользователей в базе: <b>{active_users_count}</b> (банов: <b>{len(BANNED_USERS)}</b>) | Счетов: <b>{active_bills_count}</b>\n",
         "━━━━━━━━━━━━━━",
         "💳 <b>Актуальные карты / переводы:</b>",
@@ -4215,6 +4257,16 @@ async def cmd_list_details(message: Message):
             )
     else:
         lines.append("  • Нет активных реквизитов")
+
+    lines.append("\n🪙 <b>Актуальная криптовалюта:</b>")
+    if active_crypto:
+        for idx, (net_name, address) in enumerate(active_crypto, 1):
+            lines.append(
+                f"  {idx}. <b>{net_name}</b>\n"
+                f"      └ <code>{address}</code>"
+            )
+    else:
+        lines.append("  • Нет активных криптокошельков")
 
     lines.append("\n❄️ <b>Зафриженные на 24 часа:</b>")
     if frozen_cards:
@@ -4514,7 +4566,7 @@ async def cmd_reputation_msg(message: Message, state: FSMContext):
     _touch_user_activity(message.from_user.id, message.from_user.username)
     completed, in_progress, new_requests = get_reputation_stats()
     text = (
-        "🛡️ <b>Гарантия</b>\n\n"
+        "📊 <b>Репутация сервиса</b>\n\n"
         f"• Успешно выполнено задач: <b>{completed:,}</b>\n"
         f"• В активной работе: <b>{in_progress}</b>\n"
         f"• Новых заявок сегодня: <b>{new_requests}</b>\n\n"
@@ -4551,7 +4603,7 @@ async def show_reputation(callback: CallbackQuery, state: FSMContext):
     _touch_user_activity(callback.from_user.id, callback.from_user.username)
     completed, in_progress, new_requests = get_reputation_stats()
     text = (
-        "🛡️ <b>Гарантия</b>\n\n"
+        "📊 <b>Репутация сервиса</b>\n\n"
         f"• Успешно выполнено задач: <b>{completed:,}</b>\n"
         f"• В активной работе: <b>{in_progress}</b>\n"
         f"• Новых заявок сегодня: <b>{new_requests}</b>\n\n"
@@ -4845,7 +4897,6 @@ async def show_country_selection(
 
     price_str = f"{price}$" if price > 0 else "Расчет менеджера"
     text = (
-        f"{_step_indicator(2)}\n"
         f"🎯 Выбрано: <b>{service_name}</b> ({price_str})\n\n🌍 <b>Страна"
         " вашей цели</b>\n\nВыберите страну из списка:"
     )
@@ -5180,9 +5231,9 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
             price_note = f"Сумма: <b>{_format_num(total_price)} USDT</b>"
         payment_text = (
             "⏳ <b>Оплата заказа</b>\n"
-            "👇 <b>Выберите способ оплаты ниже:</b>\n\n"
+            "Время на завершение: <b><u>20:00</u></b>\n\n"
             "⚠️ <b>Внимание:</b> Для сумм свыше 600$ оплата"
-            " картами недоступна. Доступен CryptoBot и Telegram Stars.\n\n"
+            " картами недоступна. Доступен CryptoBot и криптовалюта.\n\n"
             f"{price_note}"
         )
         keyboard = InlineKeyboardMarkup(
@@ -5196,7 +5247,14 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
                 ],
                 [
                     InlineKeyboardButton(
-                        text="⭐️ Оплата звёздами (Telegram Stars)",
+                        text="🪙 Криптовалюта",
+                        callback_data="crypto_expert",
+                        style="primary",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="⭐️ Telegram Stars",
                         callback_data="pay_stars",
                         style="primary",
                     )
@@ -5239,7 +5297,7 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
             )
         payment_text = (
             "⏳ <b>Оплата заказа</b>\n"
-            "👇 <b>Выберите способ оплаты ниже:</b>\n\n"
+            "Время на завершение: <b><u>20:00</u></b>\n\n"
             f"{bill_prefix}"
             f"💳 <b>Способ оплаты ({country})</b>\n"
             f"{sum_line}"
@@ -5421,7 +5479,7 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
         text = (
             "❌ <b>Реквизиты временно недоступны</b>\n\n"
             f"В данный момент реквизиты для страны <b>{country}</b> недоступны."
-            " Воспользуйтесь CryptoBot или Telegram Stars 👇"
+            " Воспользуйтесь CryptoBot, криптовалютой или Telegram Stars 👇"
         )
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -5434,7 +5492,14 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
                 ],
                 [
                     InlineKeyboardButton(
-                        text="⭐️ Оплата звёздами (Telegram Stars)",
+                        text="🪙 Криптовалюта",
+                        callback_data="crypto_expert",
+                        style="primary",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="⭐️ Telegram Stars",
                         callback_data="pay_stars",
                         style="primary",
                     )
@@ -5686,7 +5751,49 @@ async def process_crypto_expert(callback: CallbackQuery, state: FSMContext):
         await callback.answer()
     except Exception:
         pass
-    await process_go_to_payment(callback, state)
+    user_id = callback.from_user.id
+    _reset_payment_step_tracking(user_id, leave_step=True)
+    _track_user_step(user_id, "payment_method", callback.from_user.username)
+    await state.update_data(payment_method="crypto")
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="💎 USDT (TRC-20)",
+                    callback_data="pay_crypto_trc20",
+                    style="primary",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="💵 USDT (BEP-20)",
+                    callback_data="pay_crypto_bep20",
+                    style="danger",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🪙 USDT (TON)",
+                    callback_data="pay_crypto_ton",
+                    style="primary",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🪙 Bitcoin (BTC)",
+                    callback_data="pay_crypto_btc",
+                    style="danger",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Назад", callback_data="go_to_payment", style="primary"
+                )
+            ],
+        ]
+    )
+    text = "🪙 Выберите криптовалютную сеть для перевода:"
+    await render_step(callback, state, "payment.jpg", text, keyboard)
 
 
 @router.callback_query(F.data.startswith("pay_crypto_"))
@@ -5695,7 +5802,95 @@ async def process_pay_crypto(callback: CallbackQuery, state: FSMContext):
         await callback.answer()
     except Exception:
         pass
-    await process_go_to_payment(callback, state)
+    user_id = callback.from_user.id
+    _reset_payment_step_tracking(user_id, leave_step=True)
+    _track_user_step(user_id, "payment_method", callback.from_user.username)
+    await state.update_data(payment_method="crypto")
+    net_key = callback.data.split("_")[2]
+    net_info = CRYPTO_NETWORKS.get(net_key)
+    if not net_info:
+        await callback.answer("Сеть не найдена", show_alert=True)
+        return
+
+    address = get_next_crypto(net_key)
+    if not address:
+        text = (
+            "❌ <b>Реквизиты временно недоступны</b>\n\n"
+            f"В данный момент реквизиты для сети <b>{net_info['name']}</b>"
+            " недоступны, мы уже решаем эту проблему. Оплатите другим способом"
+            " (например, через CryptoBot или карту) 👇"
+        )
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🤖 CryptoBot",
+                        callback_data="pay_cryptobot",
+                        style="danger",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="💳 Оплата картой",
+                        callback_data="pay_card_option",
+                        style="primary",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="⬅️ Назад", callback_data="crypto_expert", style="primary"
+                    )
+                ],
+            ]
+        )
+        await render_step(callback, state, "payment.jpg", text, keyboard)
+        return
+
+    data, _, curr_code, curr_symbol, total_price, _ = await get_payment_context(
+        user_id, state
+    )
+    rate = await get_exchange_rate(curr_code)
+    local_amount = round(float(total_price) * rate) if float(total_price) > 0 else 0
+    orig_price = data.get("original_total_price") or total_price
+    disc_pct = int(data.get("promo_discount_pct", 0) or 0)
+    has_disc = disc_pct > 0 and float(orig_price) > float(total_price or 0)
+
+    if float(total_price) > 0 and has_disc:
+        price_str = (
+            f"<s>{_format_num(orig_price)}$</s> → <b>{_format_num(total_price)}$</b> "
+            f"<b>(-{disc_pct}%)</b> <i>(≈ {local_amount:,} {curr_symbol})</i>"
+        )
+    elif float(total_price) > 0:
+        price_str = (
+            f"<b>{_format_num(total_price)}$</b> <i>(≈ {local_amount:,} {curr_symbol})</i>"
+        )
+    else:
+        price_str = "<b>Индивидуальный расчет</b>"
+
+    text = (
+        f"💳 <b>Оплата {net_info['name']}</b>\n\n"
+        f"• Сумма: {price_str}\n"
+        f"• Сеть: <b>{net_info['network']}</b>\n"
+        f"• Реквизиты:\n<code>{address}</code>\n\n"
+        "💡 <i>После перевода прикрепите фото скриншот оплаты перевода.</i>"
+    )
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Прикрепить чек",
+                    callback_data="ask_for_receipt",
+                    style="danger",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Назад", callback_data="crypto_expert", style="primary"
+                )
+            ],
+        ]
+    )
+    await render_step(callback, state, "payment.jpg", text, keyboard)
 
 
 @router.callback_query(F.data == "ask_for_receipt")
