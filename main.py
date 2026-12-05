@@ -738,12 +738,12 @@ async def _issue_bill_to_client(
 
     if discount_pct > 0:
         sum_line = (
-            f"💵 <b>Общая сумма заказа: <s>{_format_num(original_price)}$</s> → "
+            f"💵 <b>Сумма к оплате: <s>{_format_num(original_price)}$</s> → "
             f"<b>{amount_str}$</b> (<b>{amount_str} USDT</b>, -{discount_pct}%)</b>"
         )
     else:
         sum_line = (
-            f"💵 <b>Общая сумма заказа: {amount_str}$ (<b>{amount_str} USDT</b>)</b>"
+            f"💵 <b>Сумма к оплате: {amount_str}$ (<b>{amount_str} USDT</b>)</b>"
         )
 
     bill_text = (
@@ -5020,12 +5020,12 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
 
     if has_disc:
         sum_line = (
-            f"💵 <b>Общая сумма заказа: <s>{_format_num(orig_price)}$</s> → "
+            f"💵 <b>Сумма к оплате: <s>{_format_num(orig_price)}$</s> → "
             f"<b>{_format_num(total_price)}$</b> (<b>{_format_num(total_price)} USDT</b>, -{disc_pct}%)</b>"
         )
     else:
         sum_line = (
-            f"💵 <b>Общая сумма заказа: {_format_num(total_price)}$ "
+            f"💵 <b>Сумма к оплате: {_format_num(total_price)}$ "
             f"(<b>{_format_num(total_price)} USDT</b>)</b>"
         )
 
@@ -5081,12 +5081,12 @@ async def _render_direct_crypto_payment(
 
     if has_disc:
         sum_line = (
-            f"💵 <b>Общая сумма заказа: <s>{_format_num(orig_price)}$</s> → "
+            f"💵 <b>Сумма к оплате: <s>{_format_num(orig_price)}$</s> → "
             f"<b>{_format_num(total_price)}$</b> (<b>{_format_num(total_price)} USDT</b>, -{disc_pct}%)</b>"
         )
     else:
         sum_line = (
-            f"💵 <b>Общая сумма заказа: {_format_num(total_price)}$ "
+            f"💵 <b>Сумма к оплате: {_format_num(total_price)}$ "
             f"(<b>{_format_num(total_price)} USDT</b>)</b>"
         )
 
@@ -5199,7 +5199,7 @@ async def process_pay_cryptobot(callback: CallbackQuery, state: FSMContext):
         sum_txt = f"<b>{_format_num(total_price)}$</b> (<b>{_format_num(total_price)} USDT</b>)"
 
     text = (
-        f"🤖 CryptoBot\n\n💵 <b>Общая сумма заказа: {sum_txt}</b>\n\nПосле оплаты"
+        f"🤖 CryptoBot\n\n💵 <b>Сумма к оплате: {sum_txt}</b>\n\nПосле оплаты"
         " нажмите кнопку проверки:"
     )
     await _stage_handler(
