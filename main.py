@@ -302,6 +302,16 @@ def _apply_discount_once(base_price: float | int, discount_pct: int) -> float | 
     return round(discounted, 2)
 
 
+def _format_usdt_amount(price_val, orig_val=None, discount_pct: int = 0) -> str:
+    amount_str = _format_num(price_val)
+    if discount_pct > 0 and orig_val and float(orig_val) > float(price_val or 0):
+        return (
+            f"<s>{_format_num(orig_val)} USDT</s> → "
+            f"<b>{amount_str} USDT</b> <b>(-{discount_pct}%)</b>"
+        )
+    return f"<b>{amount_str} USDT</b>"
+
+
 def _is_paid_client_order(order_data: dict) -> bool:
     status_low = (order_data.get("status") or "").strip().lower()
     if not status_low:
@@ -736,15 +746,9 @@ async def _issue_bill_to_client(
             curr_symbol="$",
         )
 
-    if discount_pct > 0:
-        sum_line = (
-            f"💵 <b>Сумма к оплате: <s>{_format_num(original_price)}$</s> → "
-            f"<b>{amount_str}$</b> (<b>{amount_str} USDT</b>, -{discount_pct}%)</b>"
-        )
-    else:
-        sum_line = (
-            f"💵 <b>Сумма к оплате: {amount_str}$ (<b>{amount_str} USDT</b>)</b>"
-        )
+    sum_line = (
+        f"💵 <b>Сумма к оплате: {_format_usdt_amount(effective_price, original_price, discount_pct)}</b>"
+    )
 
     bill_text = (
         f"{PAYMENT_STAGE_HEADERS['method']}\n\n"
@@ -801,7 +805,7 @@ async def _issue_bill_to_client(
             await caller_state.update_data(bot_msg_id=sent_bill.message_id)
         _arm_dialog_timer(bot, target_user_id, staff_id=caller_id)
         return True, (
-            f"✅ Счет на <b>{service_name}</b> (<b>{amount_str}$</b>) отправлен"
+            f"✅ Счет на <b>{service_name}</b> (<b>{amount_str} USDT</b>) отправлен"
             f" пользователю <code>{target_user_id}</code> (страна:"
             f" <b>{country}</b>)."
         )
@@ -850,7 +854,7 @@ def _build_staff_action_guide(mode: str, target_user_id: int) -> str:
             f"🧾 <b>Выставление счета клиенту (ID: <code>{target_user_id}</code>)</b>\n\n"
             "<b>Как заполнить:</b> отправьте одним сообщением <code>&lt;услуга&gt; &lt;сумма$&gt;</code>\n"
             "• Пример: <code>особый заказ 220$</code> или <code>Избить 250$</code>\n"
-            "• Итоговая сумма рассчитывается в долларах ($ / USDT).\n"
+            "• Итоговая сумма рассчитывается в USDT.\n"
             "• Для отмены нажмите кнопку <b>«Отмена»</b> ниже.\n\n"
             "<i>Шпаргалка ручных команд:</i>\n"
             f"• Счет: <code>/bill {target_user_id} особый заказ 220$</code>\n"
@@ -3300,8 +3304,7 @@ async def cb_promo_approve(callback: CallbackQuery, state: FSMContext):
 
     if float(raw_full) > 0:
         price_line = (
-            f"\nСумма заказа: <s>{_format_num(raw_full)}$</s> → "
-            f"<b>{_format_num(discounted_price)}$</b> <b>(-{disc_pct}%)</b>"
+            f"\nСумма заказа: {_format_usdt_amount(discounted_price, raw_full, disc_pct)}"
         )
     else:
         price_line = ""
@@ -5016,18 +5019,10 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
 
     orig_price = data.get("original_total_price") or total_price
     disc_pct = int(data.get("promo_discount_pct", 0) or 0)
-    has_disc = disc_pct > 0 and float(orig_price) > float(total_price or 0)
 
-    if has_disc:
-        sum_line = (
-            f"💵 <b>Сумма к оплате: <s>{_format_num(orig_price)}$</s> → "
-            f"<b>{_format_num(total_price)}$</b> (<b>{_format_num(total_price)} USDT</b>, -{disc_pct}%)</b>"
-        )
-    else:
-        sum_line = (
-            f"💵 <b>Сумма к оплате: {_format_num(total_price)}$ "
-            f"(<b>{_format_num(total_price)} USDT</b>)</b>"
-        )
+    sum_line = (
+        f"💵 <b>Сумма к оплате: {_format_usdt_amount(total_price, orig_price, disc_pct)}</b>"
+    )
 
     payment_text = (
         "⏳ <b>Оплата заказа</b>\n\n"
@@ -5077,23 +5072,17 @@ async def _render_direct_crypto_payment(
 
     orig_price = data.get("original_total_price") or total_price
     disc_pct = int(data.get("promo_discount_pct", 0) or 0)
-    has_disc = disc_pct > 0 and float(orig_price) > float(total_price)
+    clean_network = CRYPTO_NETWORKS.get(net_key, {}).get("network") or network_label
 
-    if has_disc:
-        sum_line = (
-            f"💵 <b>Сумма к оплате: <s>{_format_num(orig_price)}$</s> → "
-            f"<b>{_format_num(total_price)}$</b> (<b>{_format_num(total_price)} USDT</b>, -{disc_pct}%)</b>"
-        )
-    else:
-        sum_line = (
-            f"💵 <b>Сумма к оплате: {_format_num(total_price)}$ "
-            f"(<b>{_format_num(total_price)} USDT</b>)</b>"
-        )
+    sum_line = (
+        f"💵 <b>Сумма к оплате: {_format_usdt_amount(total_price, orig_price, disc_pct)}</b>"
+    )
 
     text = (
         f"{sum_line}\n\n"
-        f"<b>Сеть:</b> {network_label}\n"
-        f"<b>Кошелёк USDT:</b> <code>{address}</code>\n\n"
+        f"Монета: USDT\n"
+        f"Сеть: {clean_network}\n"
+        f"Реквизиты: <code>{address}</code>\n\n"
         "<i>После перевода нажмите кнопку ниже для отправки скриншота оплаты.</i>"
     )
     keyboard = InlineKeyboardMarkup(
@@ -5161,7 +5150,6 @@ async def process_pay_cryptobot(callback: CallbackQuery, state: FSMContext):
 
     orig_price = data.get("original_total_price") or total_price
     disc_pct = int(data.get("promo_discount_pct", 0) or 0)
-    has_disc = disc_pct > 0 and float(orig_price) > float(total_price)
 
     pay_url, inv_id = await create_cryptobot_invoice(float(total_price), "Оплата услуг")
     if not pay_url:
@@ -5190,13 +5178,7 @@ async def process_pay_cryptobot(callback: CallbackQuery, state: FSMContext):
             ],
         ]
     )
-    if has_disc:
-        sum_txt = (
-            f"<s>{_format_num(orig_price)}$</s> → <b>{_format_num(total_price)}$</b> "
-            f"(<b>{_format_num(total_price)} USDT</b>, -{disc_pct}%)"
-        )
-    else:
-        sum_txt = f"<b>{_format_num(total_price)}$</b> (<b>{_format_num(total_price)} USDT</b>)"
+    sum_txt = _format_usdt_amount(total_price, orig_price, disc_pct)
 
     text = (
         f"🤖 CryptoBot\n\n💵 <b>Сумма к оплате: {sum_txt}</b>\n\nПосле оплаты"
