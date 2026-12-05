@@ -1606,6 +1606,14 @@ COUNTRY_CURRENCIES = {
     "Грузия": {"code": "GEL", "symbol": "₾"},
 }
 
+RUB_CARD_COUNTRIES = {
+    "беларусь",
+    "казахстан",
+    "кыргызстан",
+    "узбекистан",
+    "армения",
+}
+
 # === КРИПТОСЕТИ ===
 CRYPTO_NETWORKS = {
     "trc20": {
@@ -5523,9 +5531,13 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
     data, country, curr_code, curr_symbol, total_price, service_name = (
         await get_payment_context(user_id, state)
     )
-    rate = await get_exchange_rate(curr_code)
+    use_rub_card_note = (country or "").strip().lower() in RUB_CARD_COUNTRIES
+    effective_curr_code = "RUB" if use_rub_card_note else curr_code
+    effective_curr_symbol = "₽" if use_rub_card_note else curr_symbol
+
+    rate = await get_exchange_rate(effective_curr_code)
     local_amount = round(float(total_price) * rate)
-    exact_local_str = _format_exact_local(local_amount, curr_symbol)
+    exact_local_str = _format_exact_local(local_amount, effective_curr_symbol)
     orig_price = data.get("original_total_price") or total_price
     disc_pct = int(data.get("promo_discount_pct", 0) or 0)
     has_disc = disc_pct > 0 and float(orig_price) > float(total_price or 0)
@@ -5546,8 +5558,14 @@ async def process_pay_card_option(callback: CallbackQuery, state: FSMContext):
             f"💵 <b>Сумма к оплате: {exact_local_str}</b>"
         )
 
+    rub_note_line = (
+        "\n<i>Примечание: перевод на карту осуществляется в российских рублях.</i>"
+        if use_rub_card_note
+        else ""
+    )
+
     text = (
-        f"{amount_line}\n\n"
+        f"{amount_line}{rub_note_line}\n\n"
         f"<b>Банк:</b> {card['bank']}\n"
         f"<b>Реквизиты:</b> <code>{card['details']}</code>\n\n"
         "<i>После перевода нажмите кнопку ниже для отправки квитанции.</i>"
