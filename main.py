@@ -1598,6 +1598,12 @@ COUNTRY_CURRENCIES = {
     "Беларусь": {"code": "RUB", "symbol": "₽"},
     "Украина": {"code": "UAH", "symbol": "грн."},
     "Казахстан": {"code": "KZT", "symbol": "₸"},
+    "Узбекистан": {"code": "UZS", "symbol": "сум"},
+    "Кыргызстан": {"code": "KGS", "symbol": "сом"},
+    "Армения": {"code": "AMD", "symbol": "֏"},
+    "Азербайджан": {"code": "AZN", "symbol": "₼"},
+    "Молдова": {"code": "MDL", "symbol": "лей"},
+    "Грузия": {"code": "GEL", "symbol": "₾"},
 }
 
 # === КРИПТОСЕТИ ===
@@ -1694,6 +1700,12 @@ async def get_exchange_rate(target_currency: str) -> float:
         "RUB": 95.0,
         "KZT": 480.0,
         "UAH": 41.5,
+        "UZS": 12800.0,
+        "KGS": 86.0,
+        "AMD": 390.0,
+        "AZN": 1.7,
+        "MDL": 18.0,
+        "GEL": 2.75,
     }
     if target_currency == "USD":
         return 1.0
@@ -4934,6 +4946,12 @@ async def show_country_selection(
         ("🇺🇦 Украина", "country_Ukraine"),
         ("🇰🇿 Казахстан", "country_Kazakhstan"),
         ("🇧🇾 Беларусь", "country_Belarus"),
+        ("🇺🇿 Узбекистан", "country_Uzbekistan"),
+        ("🇰🇬 Кыргызстан", "country_Kyrgyzstan"),
+        ("🇦🇲 Армения", "country_Armenia"),
+        ("🇦🇿 Азербайджан", "country_Azerbaijan"),
+        ("🇲🇩 Молдова", "country_Moldova"),
+        ("🇬🇪 Грузия", "country_Georgia"),
     ]
     kb_rows = []
     for i in range(0, len(countries), 2):
@@ -5030,6 +5048,12 @@ async def process_country(callback: CallbackQuery, state: FSMContext):
         "Belarus": "Беларусь",
         "Ukraine": "Украина",
         "Kazakhstan": "Казахстан",
+        "Uzbekistan": "Узбекистан",
+        "Kyrgyzstan": "Кыргызстан",
+        "Armenia": "Армения",
+        "Azerbaijan": "Азербайджан",
+        "Moldova": "Молдова",
+        "Georgia": "Грузия",
     }
     selected = names.get(c_code, c_code)
     USER_LAST_COUNTRY[callback.from_user.id] = selected
