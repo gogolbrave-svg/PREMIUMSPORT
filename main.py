@@ -105,7 +105,7 @@ BANNER_CACHE = {}      # Кэш file_id баннеров для мгновенн
 BANNER_FILES_MAP = {}  # Кэш путей файлов из директории banners/
 
 # Трекинг активности клиентов, обращений и диалогов
-USER_PROFILES = {}        # user_id -> {"username": str|None, "first_seen": datetime|None, "last_seen": datetime|None, "last_service": str|None, "max_step": str}
+USER_PROFILES = {}        # user_id -> {"username": str|None, "first_seen": datetime|None, "last_seen": datetime|None, "last_service": str|None, "max_step": str, "saved_draft": dict}
 USER_STEP_RANK = {}       # user_id -> int
 ACTIVE_DIALOGS = {}       # user_id -> {"closed": bool, "task": asyncio.Task|None, "expires_at": datetime|None, "last_staff_id": int|None}
 TICKET_COUNTER = 0
@@ -221,6 +221,72 @@ ORDER_STEP_BADGES = {
 }
 
 
+_DRAFT_KEYS = (
+    "service_name",
+    "service_price",
+    "urgency",
+    "urgency_price",
+    "total_price",
+    "country",
+    "curr_code",
+    "curr_symbol",
+    "target_location",
+    "target_data",
+    "debt_info",
+    "debt_wallet",
+    "special_task",
+    "photos",
+    "nav_history",
+    "payment_method",
+    "crypto_network",
+)
+
+
+async def _save_order_draft(user_id: int, state: FSMContext):
+    if user_id in BANNED_USERS:
+        return
+    data = await state.get_data()
+    draft = {}
+    for k in _DRAFT_KEYS:
+        if k in data and data[k] is not None:
+            draft[k] = list(data[k]) if isinstance(data[k], list) else data[k]
+    if not draft:
+        return
+    prof = USER_PROFILES.setdefault(
+        user_id,
+        {
+            "username": None,
+            "first_seen": datetime.datetime.now(),
+            "last_seen": datetime.datetime.now(),
+            "last_service": None,
+            "max_step": STEP_LABELS.get("catalog"),
+        },
+    )
+    existing = dict(prof.get("saved_draft") or {})
+    existing.update(draft)
+    prof["saved_draft"] = existing
+
+
+async def _restore_order_draft_if_needed(user_id: int, state: FSMContext) -> dict:
+    data = await state.get_data()
+    prof = USER_PROFILES.get(user_id) or {}
+    saved = dict(prof.get("saved_draft") or {})
+    if not saved:
+        return dict(data)
+    merged = {**saved, **dict(data)}
+    for k, v in saved.items():
+        if data.get(k) is None and v is not None:
+            merged[k] = list(v) if isinstance(v, list) else v
+    await state.update_data(**merged)
+    return merged
+
+
+def _clear_order_draft(user_id: int):
+    prof = USER_PROFILES.get(user_id)
+    if prof and "saved_draft" in prof:
+        prof.pop("saved_draft", None)
+
+
 def _normalize_price_value(val):
     if val is None:
         return None
@@ -305,6 +371,7 @@ async def _stage_handler(
         await state.set_state(OrderForm.payment)
     else:
         _track_user_step(user_id, "payment_method", username, service_name=service_name)
+    await _save_order_draft(user_id, state)
     header = PAYMENT_STAGE_HEADERS.get(stage_key, PAYMENT_STAGE_HEADERS["method"])
     full_text = f"{header}\n\n{text}" if text else header
     await render_step(event, state, banner_name, full_text, reply_markup)
@@ -781,6 +848,7 @@ async def _issue_bill_to_client(
             curr_code="USD",
             curr_symbol="$",
         )
+    await _save_order_draft(target_user_id, caller_state)
 
     sum_line = f"💵 <b>Сумма к оплате: {amount_str}$</b>"
 
@@ -806,7 +874,7 @@ async def _issue_bill_to_client(
                     chat_id=target_user_id,
                     photo=BANNER_CACHE[banner_name],
                     caption=bill_text,
-                    reply_markup=build_payment_keyboard(back_callback="go_to_payment"),
+                    reply_markup=build_payment_keyboard(back_callback="order_back_step"),
                     parse_mode="HTML",
                 )
             elif banner_path and os.path.exists(banner_path):
@@ -814,7 +882,7 @@ async def _issue_bill_to_client(
                     chat_id=target_user_id,
                     photo=FSInputFile(banner_path),
                     caption=bill_text,
-                    reply_markup=build_payment_keyboard(back_callback="go_to_payment"),
+                    reply_markup=build_payment_keyboard(back_callback="order_back_step"),
                     parse_mode="HTML",
                 )
                 if sent_bill.photo:
@@ -823,7 +891,7 @@ async def _issue_bill_to_client(
                 sent_bill = await bot.send_message(
                     chat_id=target_user_id,
                     text=bill_text,
-                    reply_markup=build_payment_keyboard(back_callback="go_to_payment"),
+                    reply_markup=build_payment_keyboard(back_callback="order_back_step"),
                     parse_mode="HTML",
                 )
             last_err = ""
@@ -1639,7 +1707,7 @@ def build_payment_keyboard(
 
 
 async def get_payment_context(user_id: int, state: FSMContext):
-    data = await state.get_data()
+    data = await _restore_order_draft_if_needed(user_id, state)
     bill = USER_BILLS.get(user_id, {})
     locked = USER_LOCKED_AMOUNTS.get(user_id, {})
     prof = USER_PROFILES.get(user_id, {})
@@ -1663,6 +1731,8 @@ async def get_payment_context(user_id: int, state: FSMContext):
             if data.get("total_price") is not None
             else prob_data.get("total_price")
             if prob_data.get("total_price") is not None
+            else data.get("service_price")
+            if data.get("service_price") is not None
             else 100
         )
         total_price = raw_price
@@ -1953,6 +2023,7 @@ async def render_step(
 
 
 async def _full_reset_user_session(user_id: int, state: FSMContext, username: str | None = None):
+    await _save_order_draft(user_id, state)
     await state.clear()
     _cancel_abandoned_reminder(user_id)
     _clear_back_after_service_flags(user_id)
@@ -1968,6 +2039,7 @@ async def show_main_menu(event: Message | CallbackQuery, state: FSMContext):
     user_id = event.from_user.id
     if user_id in BANNED_USERS:
         return
+    await _save_order_draft(user_id, state)
     await state.clear()
     _clear_back_after_service_flags(user_id)
     _touch_user_activity(user_id, event.from_user.username)
@@ -2012,7 +2084,7 @@ async def show_main_menu(event: Message | CallbackQuery, state: FSMContext):
 async def _show_catalog_step(
     event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
 ):
-    data = await state.get_data()
+    data = await _restore_order_draft_if_needed(event.from_user.id, state)
     _track_user_step(
         event.from_user.id,
         "catalog",
@@ -2022,6 +2094,7 @@ async def _show_catalog_step(
     await state.set_state(OrderForm.service)
     if record_history:
         await _push_nav_step(state, "service")
+    await _save_order_draft(event.from_user.id, state)
     text = (
         f"{ORDER_STEP_BADGES['service']}\n\n"
         "🛒 <b>Каталог услуг</b>\n\nВыберите подходящий вариант из списка ниже:"
@@ -2038,11 +2111,12 @@ async def _show_catalog_step(
 async def _show_debt_info_step(
     event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
 ):
-    data = await state.get_data()
+    data = await _restore_order_draft_if_needed(event.from_user.id, state)
     _track_user_step(event.from_user.id, "debt_info", event.from_user.username, service_name=data.get("service_name"))
     await state.set_state(OrderForm.debt_info)
     if record_history:
         await _push_nav_step(state, "debt_info")
+    await _save_order_draft(event.from_user.id, state)
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[[
             InlineKeyboardButton(
@@ -2069,11 +2143,12 @@ async def _show_debt_info_step(
 async def _show_debt_wallet_step(
     event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
 ):
-    data = await state.get_data()
+    data = await _restore_order_draft_if_needed(event.from_user.id, state)
     _track_user_step(event.from_user.id, "debt_wallet", event.from_user.username, service_name=data.get("service_name"))
     await state.set_state(OrderForm.debt_wallet)
     if record_history:
         await _push_nav_step(state, "debt_wallet")
+    await _save_order_draft(event.from_user.id, state)
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[[
             InlineKeyboardButton(
@@ -2101,11 +2176,12 @@ async def _show_debt_wallet_step(
 async def _show_special_task_step(
     event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
 ):
-    data = await state.get_data()
+    data = await _restore_order_draft_if_needed(event.from_user.id, state)
     _track_user_step(event.from_user.id, "special_task", event.from_user.username, service_name=data.get("service_name"))
     await state.set_state(OrderForm.special_task)
     if record_history:
         await _push_nav_step(state, "special_task")
+    await _save_order_draft(event.from_user.id, state)
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[[
             InlineKeyboardButton(
@@ -2133,12 +2209,13 @@ async def _show_special_task_step(
 async def _show_target_location_step(
     event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
 ):
-    data = await state.get_data()
+    data = await _restore_order_draft_if_needed(event.from_user.id, state)
     selected = data.get("country") or USER_LAST_COUNTRY.get(event.from_user.id, "Россия")
     _track_user_step(event.from_user.id, "target_location", event.from_user.username, service_name=data.get("service_name"))
     await state.set_state(OrderForm.target_location)
     if record_history:
         await _push_nav_step(state, "target_location")
+    await _save_order_draft(event.from_user.id, state)
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[[
             InlineKeyboardButton(
@@ -2166,11 +2243,12 @@ async def _show_target_location_step(
 async def _show_target_data_step(
     event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
 ):
-    data = await state.get_data()
+    data = await _restore_order_draft_if_needed(event.from_user.id, state)
     _track_user_step(event.from_user.id, "target_data", event.from_user.username, service_name=data.get("service_name"))
     await state.set_state(OrderForm.target_data)
     if record_history:
         await _push_nav_step(state, "target_data")
+    await _save_order_draft(event.from_user.id, state)
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[[
             InlineKeyboardButton(
@@ -2198,12 +2276,13 @@ async def _show_target_data_step(
 async def _show_photos_step(
     event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
 ):
-    data = await state.get_data()
+    data = await _restore_order_draft_if_needed(event.from_user.id, state)
     photos = data.get("photos") or []
     _track_user_step(event.from_user.id, "photos", event.from_user.username, service_name=data.get("service_name"))
     await state.set_state(OrderForm.photos)
     if record_history:
         await _push_nav_step(state, "photos")
+    await _save_order_draft(event.from_user.id, state)
     if photos:
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -2259,11 +2338,12 @@ async def _show_photos_step(
 async def _show_urgency_step(
     event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
 ):
-    data = await state.get_data()
+    data = await _restore_order_draft_if_needed(event.from_user.id, state)
     _track_user_step(event.from_user.id, "urgency", event.from_user.username, service_name=data.get("service_name"))
     await state.set_state(OrderForm.urgency)
     if record_history:
         await _push_nav_step(state, "urgency")
+    await _save_order_draft(event.from_user.id, state)
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -2308,7 +2388,7 @@ async def _show_summary_step(
     event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
 ):
     user_id = event.from_user.id
-    data = await state.get_data()
+    data = await _restore_order_draft_if_needed(user_id, state)
     _track_user_step(user_id, "summary", event.from_user.username, service_name=data.get("service_name"))
     await state.set_state(OrderForm.summary)
     if record_history:
@@ -2338,6 +2418,7 @@ async def _show_summary_step(
         curr_code="USD",
         curr_symbol="$",
     )
+    await _save_order_draft(user_id, state)
 
     if float(total_price) > 0:
         price_display = f"<b>{_format_num(total_price)}$</b>"
@@ -2351,9 +2432,9 @@ async def _show_summary_step(
     summary_text = (
         f"{ORDER_STEP_BADGES['summary']}\n\n"
         "✨ <b>Сводка заказа:</b>\n\n"
-        f"• Услуга: <b>{data.get('service_name')}</b>\n"
+        f"• Услуга: <b>{data.get('service_name') or 'Услуга'}</b>\n"
         f"• Срочность: {urgency}\n"
-        f"• Страна: {data.get('country')}\n\n"
+        f"• Страна: {data.get('country') or USER_LAST_COUNTRY.get(user_id, 'Россия')}\n\n"
         f"💵 <b>Сумма к оплате: {price_display}</b>"
     )
     keyboard = InlineKeyboardMarkup(
@@ -2384,7 +2465,7 @@ async def _show_summary_step(
 async def _navigate_to_step_key(
     callback: CallbackQuery, state: FSMContext, step_key: str
 ):
-    data = await state.get_data()
+    data = await _restore_order_draft_if_needed(callback.from_user.id, state)
     service_name = data.get("service_name") or ""
     if step_key == "service":
         await _show_catalog_step(callback, state, record_history=False)
@@ -2415,8 +2496,9 @@ async def _navigate_to_step_key(
 @router.callback_query(F.data == "order_back_step")
 async def cb_order_back_step(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
+    user_id = callback.from_user.id
     current_state = await state.get_state()
-    data = await state.get_data()
+    data = await _restore_order_draft_if_needed(user_id, state)
     service_name = data.get("service_name") or ""
 
     state_to_key = {
@@ -2434,6 +2516,23 @@ async def cb_order_back_step(callback: CallbackQuery, state: FSMContext):
         OrderForm.receipt.state: "receipt",
     }
     current_key = state_to_key.get(current_state)
+
+    # При выходе из оплаты всегда возвращаем на сводку заказа (если услуга не особый заказ без цены),
+    # чтобы шаг назад был чётким и предсказуемым даже после перезапуска бота или /start.
+    if current_state == OrderForm.payment.state:
+        history = [s for s in (data.get("nav_history") or []) if s != "payment"]
+        if history and history[-1] == "summary":
+            history.pop()
+        await state.update_data(nav_history=history)
+        if service_name and (service_name or "").strip().lower() != "особый заказ":
+            await _show_summary_step(callback, state, record_history=False)
+            return
+        if data.get("country") or data.get("urgency"):
+            await _show_urgency_step(callback, state, record_history=False)
+            return
+        await _show_catalog_step(callback, state, record_history=False)
+        return
+
     prev_step = await _pop_nav_step(state, current_key)
 
     if prev_step and prev_step != current_key:
@@ -2466,13 +2565,6 @@ async def cb_order_back_step(callback: CallbackQuery, state: FSMContext):
         await _show_photos_step(callback, state, record_history=False)
     elif current_state == OrderForm.summary.state:
         await _show_urgency_step(callback, state, record_history=False)
-    elif current_state == OrderForm.payment.state:
-        if service_name and (service_name or "").strip().lower() != "особый заказ":
-            await _show_summary_step(callback, state, record_history=False)
-        elif data.get("country"):
-            await _show_urgency_step(callback, state, record_history=False)
-        else:
-            await _show_catalog_step(callback, state, record_history=False)
     else:
         await _show_catalog_step(callback, state, record_history=False)
 
@@ -2498,6 +2590,7 @@ async def cmd_ban_user(message: Message, state: FSMContext):
         _close_dialog_state(user_id)
         USER_LAST_BROADCAST.pop(user_id, None)
         PROBLEM_USERS.pop(user_id, None)
+        _clear_order_draft(user_id)
         USER_BILLS.pop(user_id, None)
         queue_db(("bill_delete", user_id))
         _clear_locked_amount(user_id)
@@ -2572,6 +2665,7 @@ async def _set_order_status_and_notify(
     if "выполнен" in new_status.lower():
         _cancel_abandoned_reminder(target_user_id)
         _clear_back_after_service_flags(target_user_id)
+        _clear_order_draft(target_user_id)
         USER_BILLS.pop(target_user_id, None)
         queue_db(("bill_delete", target_user_id))
         _clear_locked_amount(target_user_id)
@@ -2870,7 +2964,7 @@ async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContex
     await _fast_answer_cb(callback)
 
     _touch_user_activity(user_id, callback.from_user.username)
-    data = await state.get_data()
+    data = await _restore_order_draft_if_needed(user_id, state)
     bill = USER_BILLS.get(user_id) or {}
     locked = USER_LOCKED_AMOUNTS.get(user_id) or {}
     prof = USER_PROFILES.get(user_id) or {}
@@ -2927,6 +3021,7 @@ async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContex
             "total_price": restored_price,
         })
         await state.update_data(**merged_ctx)
+        await _save_order_draft(user_id, state)
         _track_user_step(
             user_id,
             "payment",
@@ -3581,7 +3676,6 @@ async def cmd_add_crypto(message: Message):
         )
         return
 
-    # Поддерживаем форматы: "<адрес> USDT TON", "<адрес> USDT TRC20", "<адрес> TON", "<адрес> TRC20"
     if len(parts) >= 3 and parts[-2].upper() == "USDT":
         raw_net = f"USDT {parts[-1]}"
         address = " ".join(parts[:-2]).strip()
@@ -4199,6 +4293,7 @@ async def process_start_order(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
     user_id = callback.from_user.id
     _cancel_abandoned_reminder(user_id)
+    await _restore_order_draft_if_needed(user_id, state)
     await state.update_data(nav_history=["service"])
     await _show_catalog_step(callback, state, record_history=False)
 
@@ -4222,6 +4317,7 @@ async def process_service(callback: CallbackQuery, state: FSMContext):
         service_price=price,
         nav_history=["service"],
     )
+    await _save_order_draft(callback.from_user.id, state)
 
     if service_name == "Выбить долг":
         _record_problem_user(
@@ -4261,6 +4357,7 @@ async def show_country_selection(
     await state.set_state(OrderForm.country)
     if record_history:
         await _push_nav_step(state, "country")
+    await _save_order_draft(event.from_user.id, state)
     countries = [
         ("🇷🇺 Россия", "country_Russia"),
         ("🇺🇦 Украина", "country_Ukraine"),
@@ -4314,6 +4411,7 @@ async def show_country_selection(
 async def process_debt_info(message: Message, state: FSMContext):
     _track_user_step(message.from_user.id, "debt_info", message.from_user.username)
     await state.update_data(debt_info=message.text.strip())
+    await _save_order_draft(message.from_user.id, state)
     data = await state.get_data()
     _record_problem_user(
         user_id=message.from_user.id,
@@ -4329,6 +4427,7 @@ async def process_debt_info(message: Message, state: FSMContext):
 async def process_debt_wallet(message: Message, state: FSMContext):
     _track_user_step(message.from_user.id, "debt_wallet", message.from_user.username)
     await state.update_data(debt_wallet=message.text.strip())
+    await _save_order_draft(message.from_user.id, state)
     data = await state.get_data()
     _record_problem_user(
         user_id=message.from_user.id,
@@ -4346,6 +4445,7 @@ async def process_debt_wallet(message: Message, state: FSMContext):
 async def process_special_task(message: Message, state: FSMContext):
     _track_user_step(message.from_user.id, "special_task", message.from_user.username)
     await state.update_data(special_task=message.text.strip())
+    await _save_order_draft(message.from_user.id, state)
     data = await state.get_data()
     _record_problem_user(
         user_id=message.from_user.id,
@@ -4383,6 +4483,7 @@ async def process_country(callback: CallbackQuery, state: FSMContext):
         curr_code="USD",
         curr_symbol="$",
     )
+    await _save_order_draft(callback.from_user.id, state)
     data = await state.get_data()
     if (data.get("service_name") or "").lower() == "особый заказ":
         _record_problem_user(
@@ -4407,6 +4508,7 @@ async def process_country(callback: CallbackQuery, state: FSMContext):
 async def process_target_location(message: Message, state: FSMContext):
     _track_user_step(message.from_user.id, "target_location", message.from_user.username)
     await state.update_data(target_location=message.text.strip())
+    await _save_order_draft(message.from_user.id, state)
     data = await state.get_data()
     if (data.get("service_name") or "").lower() == "особый заказ":
         _record_problem_user(
@@ -4433,6 +4535,7 @@ async def process_target_data(message: Message, state: FSMContext):
     existing_data = await state.get_data()
     existing_photos = existing_data.get("photos") or []
     await state.update_data(target_data=message.text.strip(), photos=existing_photos)
+    await _save_order_draft(message.from_user.id, state)
     data = await state.get_data()
     if (data.get("service_name") or "").lower() == "особый заказ":
         _record_problem_user(
@@ -4467,6 +4570,7 @@ async def process_photo(message: Message, state: FSMContext):
     if photo_id not in photos:
         photos.append(photo_id)
         await state.update_data(photos=photos)
+        await _save_order_draft(message.from_user.id, state)
 
     await _show_photos_step(message, state, record_history=False)
 
@@ -4489,6 +4593,7 @@ async def process_urgency(callback: CallbackQuery, state: FSMContext):
     }
     urgency = urg_map.get(parts[1], "📅 2-5 дней")
     await state.update_data(urgency=urgency, urgency_price=urg_price)
+    await _save_order_draft(callback.from_user.id, state)
     await _show_summary_step(callback, state, record_history=True)
 
 
@@ -4497,11 +4602,12 @@ async def process_special_order_submit(callback: CallbackQuery, state: FSMContex
     await _fast_answer_cb(callback)
     user = callback.from_user
     user_id = user.id
-    data = await state.get_data()
+    data = await _restore_order_draft_if_needed(user_id, state)
     service_name = data.get("service_name") or "Особый заказ"
 
     _cancel_abandoned_reminder(user_id)
     _clear_back_after_service_flags(user_id)
+    _clear_order_draft(user_id)
     USER_BILLS.pop(user_id, None)
     queue_db(("bill_delete", user_id))
     _clear_locked_amount(user_id)
@@ -4584,8 +4690,10 @@ async def process_special_order_submit(callback: CallbackQuery, state: FSMContex
 async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
     user_id = callback.from_user.id
+    await _restore_order_draft_if_needed(user_id, state)
     await state.set_state(OrderForm.payment)
     await _push_nav_step(state, "payment")
+    await _save_order_draft(user_id, state)
     _track_user_step(user_id, "payment", callback.from_user.username)
     _, country, _, _, total_price, service_name = (
         await get_payment_context(user_id, state)
@@ -4632,8 +4740,10 @@ async def _render_direct_crypto_payment(
 ):
     await _fast_answer_cb(callback)
     user_id = callback.from_user.id
+    await _restore_order_draft_if_needed(user_id, state)
     _track_user_step(user_id, "payment_method", callback.from_user.username)
     await state.update_data(payment_method=method_code, crypto_network=network_label)
+    await _save_order_draft(user_id, state)
 
     _, country, _, _, total_price, service_name = await get_payment_context(
         user_id, state
@@ -4716,8 +4826,10 @@ async def process_pay_crypto_trc20(callback: CallbackQuery, state: FSMContext):
 async def process_pay_cryptobot(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
     user_id = callback.from_user.id
+    await _restore_order_draft_if_needed(user_id, state)
     _track_user_step(user_id, "payment_method", callback.from_user.username)
     await state.update_data(payment_method="cryptobot")
+    await _save_order_draft(user_id, state)
     _, country, _, _, total_price, service_name = await get_payment_context(
         user_id, state
     )
@@ -4785,6 +4897,7 @@ async def process_cryptobot_check(callback: CallbackQuery, state: FSMContext):
     user = callback.from_user
     _cancel_abandoned_reminder(user.id)
     _clear_back_after_service_flags(user.id)
+    _clear_order_draft(user.id)
     PROBLEM_USERS.pop(user.id, None)
     _track_user_step(user.id, "paid", user.username, service_name=service_desc)
 
@@ -4868,8 +4981,10 @@ async def process_pay_crypto(callback: CallbackQuery, state: FSMContext):
 async def ask_for_receipt(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
     user_id = callback.from_user.id
+    await _restore_order_draft_if_needed(user_id, state)
     _track_user_step(user_id, "receipt", callback.from_user.username)
     await state.set_state(OrderForm.receipt)
+    await _save_order_draft(user_id, state)
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[[
             InlineKeyboardButton(
@@ -4888,6 +5003,7 @@ async def process_receipt_photo(message: Message, state: FSMContext):
     user = message.from_user
     _cancel_abandoned_reminder(user.id)
     _clear_back_after_service_flags(user.id)
+    _clear_order_draft(user.id)
     PROBLEM_USERS.pop(user.id, None)
     data, country, _, _, total_price, service_desc = await get_payment_context(
         user.id, state
