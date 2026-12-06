@@ -349,6 +349,11 @@ def _clear_locked_amount(user_id: int):
     queue_db(("locked_amount_delete", user_id))
 
 
+def _clear_user_bill(user_id: int):
+    USER_BILLS.pop(user_id, None)
+    queue_db(("bill_delete", user_id))
+
+
 async def _stage_handler(
     event: Message | CallbackQuery,
     state: FSMContext,
@@ -1715,14 +1720,14 @@ async def get_payment_context(user_id: int, state: FSMContext):
         or USER_LAST_COUNTRY.get(user_id, "Россия")
     )
 
-    if bill and _normalize_price_value(bill.get("total_price")) is not None and float(bill.get("total_price")) > 0:
-        total_price = bill.get("total_price")
-    elif data.get("total_price") is not None and float(data.get("total_price") or 0) > 0:
+    if data.get("total_price") is not None and float(data.get("total_price") or 0) > 0:
         total_price = data.get("total_price")
     elif data.get("service_price") is not None and float(data.get("service_price") or 0) > 0:
         base_p = float(data.get("service_price") or 0)
         urg_p = float(data.get("urgency_price") or 0)
         total_price = base_p + urg_p
+    elif bill and _normalize_price_value(bill.get("total_price")) is not None and float(bill.get("total_price")) > 0:
+        total_price = bill.get("total_price")
     elif locked and _normalize_price_value(locked.get("total_price")) is not None and float(locked.get("total_price")) > 0:
         total_price = locked.get("total_price")
     else:
@@ -2079,6 +2084,7 @@ async def _show_catalog_step(
 ):
     user_id = event.from_user.id
     _clear_locked_amount(user_id)
+    _clear_user_bill(user_id)
     data = await _restore_order_draft_if_needed(user_id, state)
     _track_user_step(
         user_id,
@@ -2991,12 +2997,12 @@ async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContex
             or prof.get("last_service")
             or "Услуга"
         )
-        if bill and _normalize_price_value(bill.get("total_price")) is not None and float(bill.get("total_price")) > 0:
-            restored_price = bill.get("total_price")
-        elif data.get("total_price") is not None and float(data.get("total_price") or 0) > 0:
+        if data.get("total_price") is not None and float(data.get("total_price") or 0) > 0:
             restored_price = data.get("total_price")
         elif data.get("service_price") is not None and float(data.get("service_price") or 0) > 0:
             restored_price = float(data.get("service_price") or 0) + float(data.get("urgency_price") or 0)
+        elif bill and _normalize_price_value(bill.get("total_price")) is not None and float(bill.get("total_price")) > 0:
+            restored_price = bill.get("total_price")
         elif locked and _normalize_price_value(locked.get("total_price")) is not None and float(locked.get("total_price")) > 0:
             restored_price = locked.get("total_price")
         else:
@@ -4284,6 +4290,7 @@ async def process_start_order(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
     user_id = callback.from_user.id
     _clear_locked_amount(user_id)
+    _clear_user_bill(user_id)
     _cancel_abandoned_reminder(user_id)
     await _restore_order_draft_if_needed(user_id, state)
     await state.update_data(nav_history=["service"])
@@ -4298,6 +4305,7 @@ async def process_service(callback: CallbackQuery, state: FSMContext):
     service_name = " ".join(parts[1:-1]).replace("_", " ")
 
     _clear_locked_amount(callback.from_user.id)
+    _clear_user_bill(callback.from_user.id)
     _clear_back_after_service_flags(callback.from_user.id)
     _track_user_step(
         callback.from_user.id,
