@@ -310,15 +310,9 @@ def _lock_user_amount(
     norm = _normalize_price_value(amount)
     if norm is None or float(norm) <= 0:
         return
-    existing = USER_LOCKED_AMOUNTS.get(user_id)
-    if existing is not None and _normalize_price_value(existing.get("total_price")) is not None and float(existing["total_price"]) > 0:
-        locked_price = _normalize_price_value(existing["total_price"])
-        locked_service = existing.get("service_name") or service_name or "Услуга"
-        locked_country = existing.get("country") or country or USER_LAST_COUNTRY.get(user_id, "Россия")
-    else:
-        locked_price = norm
-        locked_service = service_name or (USER_PROFILES.get(user_id) or {}).get("last_service") or "Услуга"
-        locked_country = country or USER_LAST_COUNTRY.get(user_id, "Россия")
+    locked_price = norm
+    locked_service = service_name or (USER_PROFILES.get(user_id) or {}).get("last_service") or "Услуга"
+    locked_country = country or USER_LAST_COUNTRY.get(user_id, "Россия")
     payload = {
         "total_price": locked_price,
         "service_name": locked_service,
@@ -1714,33 +1708,30 @@ async def get_payment_context(user_id: int, state: FSMContext):
     prob_data = (PROBLEM_USERS.get(user_id) or {}).get("data") or {}
 
     country = (
-        locked.get("country")
-        or data.get("country")
+        data.get("country")
         or bill.get("country")
+        or locked.get("country")
         or prob_data.get("country")
         or USER_LAST_COUNTRY.get(user_id, "Россия")
     )
 
-    if locked and _normalize_price_value(locked.get("total_price")) is not None and float(locked.get("total_price")) > 0:
-        total_price = locked.get("total_price")
-    elif bill and _normalize_price_value(bill.get("total_price")) is not None and float(bill.get("total_price")) > 0:
+    if bill and _normalize_price_value(bill.get("total_price")) is not None and float(bill.get("total_price")) > 0:
         total_price = bill.get("total_price")
+    elif data.get("total_price") is not None and float(data.get("total_price") or 0) > 0:
+        total_price = data.get("total_price")
+    elif data.get("service_price") is not None and float(data.get("service_price") or 0) > 0:
+        base_p = float(data.get("service_price") or 0)
+        urg_p = float(data.get("urgency_price") or 0)
+        total_price = base_p + urg_p
+    elif locked and _normalize_price_value(locked.get("total_price")) is not None and float(locked.get("total_price")) > 0:
+        total_price = locked.get("total_price")
     else:
-        raw_price = (
-            data.get("total_price")
-            if data.get("total_price") is not None
-            else prob_data.get("total_price")
-            if prob_data.get("total_price") is not None
-            else data.get("service_price")
-            if data.get("service_price") is not None
-            else 100
-        )
-        total_price = raw_price
+        total_price = 100
 
     service_name = (
-        locked.get("service_name")
-        or data.get("service_name")
+        data.get("service_name")
         or bill.get("service_name")
+        or locked.get("service_name")
         or prob_data.get("service_name")
         or prof.get("last_service")
         or "Услуга"
@@ -2025,6 +2016,7 @@ async def render_step(
 async def _full_reset_user_session(user_id: int, state: FSMContext, username: str | None = None):
     await _save_order_draft(user_id, state)
     await state.clear()
+    _clear_locked_amount(user_id)
     _cancel_abandoned_reminder(user_id)
     _clear_back_after_service_flags(user_id)
     PROBLEM_USERS.pop(user_id, None)
@@ -2041,6 +2033,7 @@ async def show_main_menu(event: Message | CallbackQuery, state: FSMContext):
         return
     await _save_order_draft(user_id, state)
     await state.clear()
+    _clear_locked_amount(user_id)
     _clear_back_after_service_flags(user_id)
     _touch_user_activity(user_id, event.from_user.username)
 
@@ -2084,9 +2077,11 @@ async def show_main_menu(event: Message | CallbackQuery, state: FSMContext):
 async def _show_catalog_step(
     event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
 ):
-    data = await _restore_order_draft_if_needed(event.from_user.id, state)
+    user_id = event.from_user.id
+    _clear_locked_amount(user_id)
+    data = await _restore_order_draft_if_needed(user_id, state)
     _track_user_step(
-        event.from_user.id,
+        user_id,
         "catalog",
         event.from_user.username,
         service_name=data.get("service_name"),
@@ -2094,7 +2089,7 @@ async def _show_catalog_step(
     await state.set_state(OrderForm.service)
     if record_history:
         await _push_nav_step(state, "service")
-    await _save_order_draft(event.from_user.id, state)
+    await _save_order_draft(user_id, state)
     text = (
         f"{ORDER_STEP_BADGES['service']}\n\n"
         "🛒 <b>Каталог услуг</b>\n\nВыберите подходящий вариант из списка ниже:"
@@ -2394,23 +2389,21 @@ async def _show_summary_step(
     if record_history:
         await _push_nav_step(state, "summary")
 
-    base_service_price = data.get("service_price", 0)
-    urg_price = data.get("urgency_price", 0)
+    base_service_price = float(data.get("service_price") or 0)
+    urg_price = float(data.get("urgency_price") or 0)
     urgency = data.get("urgency") or "📅 2-5 дней"
     computed_price = (base_service_price + urg_price) if base_service_price > 0 else 0
 
-    locked = USER_LOCKED_AMOUNTS.get(user_id)
-    if locked and _normalize_price_value(locked.get("total_price")) is not None and float(locked.get("total_price")) > 0:
-        total_price = locked.get("total_price")
+    total_price = _normalize_price_value(computed_price) or 0
+    if float(total_price) > 0:
+        _lock_user_amount(
+            user_id,
+            total_price,
+            service_name=data.get("service_name"),
+            country=data.get("country"),
+        )
     else:
-        total_price = computed_price
-        if float(total_price) > 0:
-            _lock_user_amount(
-                user_id,
-                total_price,
-                service_name=data.get("service_name"),
-                country=data.get("country"),
-            )
+        _clear_locked_amount(user_id)
 
     await state.update_data(
         total_price=total_price,
@@ -2984,33 +2977,30 @@ async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContex
 
     if has_order_ctx:
         restored_country = (
-            locked.get("country")
-            or data.get("country")
+            data.get("country")
             or bill.get("country")
+            or locked.get("country")
             or prob_data.get("country")
             or USER_LAST_COUNTRY.get(user_id, "Россия")
         )
         restored_service = (
-            locked.get("service_name")
-            or data.get("service_name")
+            data.get("service_name")
             or bill.get("service_name")
+            or locked.get("service_name")
             or prob_data.get("service_name")
             or prof.get("last_service")
             or "Услуга"
         )
-        if locked and _normalize_price_value(locked.get("total_price")) is not None and float(locked.get("total_price")) > 0:
-            restored_price = locked.get("total_price")
-        elif bill and _normalize_price_value(bill.get("total_price")) is not None and float(bill.get("total_price")) > 0:
+        if bill and _normalize_price_value(bill.get("total_price")) is not None and float(bill.get("total_price")) > 0:
             restored_price = bill.get("total_price")
+        elif data.get("total_price") is not None and float(data.get("total_price") or 0) > 0:
+            restored_price = data.get("total_price")
+        elif data.get("service_price") is not None and float(data.get("service_price") or 0) > 0:
+            restored_price = float(data.get("service_price") or 0) + float(data.get("urgency_price") or 0)
+        elif locked and _normalize_price_value(locked.get("total_price")) is not None and float(locked.get("total_price")) > 0:
+            restored_price = locked.get("total_price")
         else:
-            raw_fallback = (
-                data.get("total_price")
-                if data.get("total_price") is not None
-                else prob_data.get("total_price")
-                if prob_data.get("total_price") is not None
-                else data.get("service_price")
-            )
-            restored_price = raw_fallback if raw_fallback is not None else 100
+            restored_price = 100
 
         merged_ctx = {**prob_data, **dict(data)}
         merged_ctx.update({
@@ -4097,6 +4087,7 @@ async def cmd_reputation_msg(message: Message, state: FSMContext):
 async def back_home(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
     user_id = callback.from_user.id
+    _clear_locked_amount(user_id)
     _cancel_abandoned_reminder(user_id)
     await show_main_menu(callback, state)
 
@@ -4292,6 +4283,7 @@ async def skip_support_photo(callback: CallbackQuery, state: FSMContext):
 async def process_start_order(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
     user_id = callback.from_user.id
+    _clear_locked_amount(user_id)
     _cancel_abandoned_reminder(user_id)
     await _restore_order_draft_if_needed(user_id, state)
     await state.update_data(nav_history=["service"])
@@ -4305,6 +4297,7 @@ async def process_service(callback: CallbackQuery, state: FSMContext):
     price = int(parts[-1])
     service_name = " ".join(parts[1:-1]).replace("_", " ")
 
+    _clear_locked_amount(callback.from_user.id)
     _clear_back_after_service_flags(callback.from_user.id)
     _track_user_step(
         callback.from_user.id,
@@ -4315,6 +4308,8 @@ async def process_service(callback: CallbackQuery, state: FSMContext):
     await state.update_data(
         service_name=service_name,
         service_price=price,
+        urgency_price=0,
+        total_price=price,
         nav_history=["service"],
     )
     await _save_order_draft(callback.from_user.id, state)
@@ -4592,7 +4587,17 @@ async def process_urgency(callback: CallbackQuery, state: FSMContext):
         "standard": "📅 2-5 дней",
     }
     urgency = urg_map.get(parts[1], "📅 2-5 дней")
-    await state.update_data(urgency=urgency, urgency_price=urg_price)
+    data = await state.get_data()
+    base_price = float(data.get("service_price") or 0)
+    new_total = _normalize_price_value(base_price + urg_price) if base_price > 0 else 0
+    await state.update_data(urgency=urgency, urgency_price=urg_price, total_price=new_total)
+    if float(new_total or 0) > 0:
+        _lock_user_amount(
+            callback.from_user.id,
+            new_total,
+            service_name=data.get("service_name"),
+            country=data.get("country"),
+        )
     await _save_order_draft(callback.from_user.id, state)
     await _show_summary_step(callback, state, record_history=True)
 
