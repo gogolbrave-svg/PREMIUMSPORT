@@ -782,9 +782,7 @@ async def _issue_bill_to_client(
             curr_symbol="$",
         )
 
-    sum_line = (
-        f"💵 <b>Сумма к оплате: {amount_str}$ (<b>{amount_str} USDT</b>)</b>"
-    )
+    sum_line = f"💵 <b>Сумма к оплате: {amount_str}$</b>"
 
     bill_text = (
         f"{PAYMENT_STAGE_HEADERS['method']}\n\n"
@@ -4604,10 +4602,7 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
     queue_db(("abandoned_set", user_id, remind_at))
     _schedule_abandoned_reminder(callback.bot, user_id, remind_at)
 
-    sum_line = (
-        f"💵 <b>Сумма к оплате: {_format_num(total_price)}$ "
-        f"(<b>{_format_num(total_price)} USDT</b>)</b>"
-    )
+    sum_line = f"💵 <b>Сумма к оплате: {_format_num(total_price)}$</b>"
 
     payment_text = (
         "⏳ <b>Оплата заказа</b>\n\n"
