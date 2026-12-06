@@ -4752,7 +4752,7 @@ async def process_pay_cryptobot(callback: CallbackQuery, state: FSMContext):
             ],
         ]
     )
-    sum_txt = f"<b>{_format_num(total_price)}$</b> (<b>{_format_num(total_price)} USDT</b>)"
+    sum_txt = f"<b>{_format_num(total_price)} USDT</b>"
 
     text = (
         f"🤖 CryptoBot\n\n💵 <b>Сумма к оплате: {sum_txt}</b>\n\nПосле оплаты"
