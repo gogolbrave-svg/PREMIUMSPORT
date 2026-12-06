@@ -1455,7 +1455,7 @@ CRYPTO_NETWORKS = {
     },
     "trc20": {
         "name": "USDT TRC20",
-        "network": "TRC-20",
+        "network": "TRC20",
         "keys": ["usdt trc-20", "usdt trc20", "trc-20", "trc20"],
     },
 }
@@ -4504,15 +4504,14 @@ async def _render_direct_crypto_payment(
         )
         return
 
-    sum_line = (
-        f"💵 <b>Сумма к оплате: {_format_num(total_price)}$ "
-        f"(<b>{_format_num(total_price)} USDT</b>)</b>"
-    )
+    net_short = CRYPTO_NETWORKS.get(net_key, {}).get("network", network_label)
+    amount_str = _format_num(total_price)
 
     text = (
-        f"{sum_line}\n\n"
-        f"<b>Сеть:</b> {network_label}\n"
-        f"<b>Кошелёк USDT:</b> <code>{address}</code>\n\n"
+        f"💵 <b>Сумма к оплате: {amount_str} USDT</b>\n\n"
+        f"<b>Монета:</b> USDT\n"
+        f"<b>Сеть:</b> {net_short}\n"
+        f"<b>Реквизиты:</b> <code>{address}</code>\n\n"
         "<i>После перевода нажмите кнопку ниже для отправки скриншота оплаты.</i>"
     )
     keyboard = InlineKeyboardMarkup(
