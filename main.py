@@ -93,6 +93,7 @@ class StaffDirectForm(StatesGroup):
 USER_ORDERS = {}
 USER_LAST_COUNTRY = {}
 USER_BILLS = {}
+USER_LOCKED_AMOUNTS = {}  # user_id -> {"total_price": ..., "service_name": ..., "country": ...}
 KNOWN_USERS = {}          # user_id -> last_seen
 USER_LAST_BROADCAST = {}  # user_id -> last_broadcast
 ABANDONED_CHECKOUTS = {}  # user_id -> asyncio.Task
@@ -218,6 +219,74 @@ ORDER_STEP_BADGES = {
     "urgency": _build_step_header("03", "СРОЧНОСТЬ", 10, 72),
     "summary": _build_step_header("04", "ПОДТВЕРЖДЕНИЕ", 11, 80),
 }
+
+
+def _normalize_price_value(val):
+    if val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if num <= 0:
+        return 0
+    return int(num) if num.is_integer() else round(num, 2)
+
+
+def _lock_user_amount(
+    user_id: int,
+    amount,
+    service_name: str | None = None,
+    country: str | None = None,
+):
+    if user_id in BANNED_USERS:
+        return
+    norm = _normalize_price_value(amount)
+    if norm is None or float(norm) <= 0:
+        return
+    existing = USER_LOCKED_AMOUNTS.get(user_id)
+    if existing is not None and _normalize_price_value(existing.get("total_price")) is not None and float(existing["total_price"]) > 0:
+        locked_price = _normalize_price_value(existing["total_price"])
+        locked_service = existing.get("service_name") or service_name or "Услуга"
+        locked_country = existing.get("country") or country or USER_LAST_COUNTRY.get(user_id, "Россия")
+    else:
+        locked_price = norm
+        locked_service = service_name or (USER_PROFILES.get(user_id) or {}).get("last_service") or "Услуга"
+        locked_country = country or USER_LAST_COUNTRY.get(user_id, "Россия")
+    payload = {
+        "total_price": locked_price,
+        "service_name": locked_service,
+        "country": locked_country,
+    }
+    USER_LOCKED_AMOUNTS[user_id] = payload
+    queue_db(("locked_amount_set", user_id, dict(payload)))
+
+
+def _overwrite_locked_amount(
+    user_id: int,
+    amount,
+    service_name: str | None = None,
+    country: str | None = None,
+):
+    if user_id in BANNED_USERS:
+        return
+    norm = _normalize_price_value(amount)
+    if norm is None or float(norm) <= 0:
+        return
+    locked_service = service_name or (USER_PROFILES.get(user_id) or {}).get("last_service") or "Услуга"
+    locked_country = country or USER_LAST_COUNTRY.get(user_id, "Россия")
+    payload = {
+        "total_price": norm,
+        "service_name": locked_service,
+        "country": locked_country,
+    }
+    USER_LOCKED_AMOUNTS[user_id] = payload
+    queue_db(("locked_amount_set", user_id, dict(payload)))
+
+
+def _clear_locked_amount(user_id: int):
+    USER_LOCKED_AMOUNTS.pop(user_id, None)
+    queue_db(("locked_amount_delete", user_id))
 
 
 async def _stage_handler(
@@ -371,6 +440,8 @@ def _get_latest_order_status(user_id: int) -> str:
         return orders[-1].get("status") or "— Нет заказов"
     if user_id in USER_BILLS:
         return "🧾 Выставлен счет (ожидает оплаты)"
+    if user_id in USER_LOCKED_AMOUNTS:
+        return "💵 Сумма зафиксирована (ожидает оплаты)"
     return "— Нет заказов"
 
 
@@ -391,9 +462,11 @@ def _format_user_summary_block(user_id: int, data: dict | None = None) -> str:
         else "сейчас"
     )
     bill = USER_BILLS.get(user_id) or {}
+    locked = USER_LOCKED_AMOUNTS.get(user_id) or {}
     last_order = USER_ORDERS.get(user_id)[-1] if USER_ORDERS.get(user_id) else {}
     service_val = (
         (data or {}).get("service_name")
+        or locked.get("service_name")
         or prof.get("last_service")
         or bill.get("service_name")
         or last_order.get("service_name")
@@ -403,7 +476,9 @@ def _format_user_summary_block(user_id: int, data: dict | None = None) -> str:
     order_status = _get_latest_order_status(user_id)
     orders_count = len(USER_ORDERS.get(user_id, []))
 
-    price_val = (data or {}).get("total_price")
+    price_val = locked.get("total_price")
+    if price_val in (None, 0):
+        price_val = (data or {}).get("total_price")
     if price_val in (None, 0):
         price_val = (data or {}).get("service_price") or bill.get("total_price") or last_order.get("total_price")
 
@@ -537,7 +612,7 @@ def _clear_back_after_service_flags(user_id: int):
 def _has_active_unpaid_item(user_id: int) -> bool:
     if user_id in BANNED_USERS:
         return False
-    if user_id in USER_BILLS:
+    if user_id in USER_BILLS or user_id in USER_LOCKED_AMOUNTS:
         return True
     if user_id in ABANDONED_CHECKOUTS or user_id in ABANDONED_DEADLINES:
         return True
@@ -692,6 +767,12 @@ async def _issue_bill_to_client(
         "curr_code": "USD",
         "curr_symbol": "$",
     }
+    _overwrite_locked_amount(
+        target_user_id,
+        amount_val,
+        service_name=service_name,
+        country=country,
+    )
     if caller_id == target_user_id:
         await caller_state.update_data(
             service_name=service_name,
@@ -1110,6 +1191,12 @@ async def init_db():
                 curr_symbol TEXT NOT NULL,
                 bill_msg_id BIGINT NULL
             );
+            CREATE TABLE IF NOT EXISTS user_locked_amounts (
+                user_id BIGINT PRIMARY KEY,
+                service_name TEXT NOT NULL,
+                total_price INTEGER NOT NULL,
+                country TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS abandoned_checkouts (
                 user_id BIGINT PRIMARY KEY,
                 remind_at TIMESTAMP NOT NULL
@@ -1214,6 +1301,18 @@ async def init_db():
                 "curr_code": row["curr_code"],
                 "curr_symbol": row["curr_symbol"],
                 "bill_msg_id": row["bill_msg_id"],
+            }
+
+        USER_LOCKED_AMOUNTS.clear()
+        for row in await conn.fetch("""
+            SELECT user_id, service_name, total_price, country
+            FROM user_locked_amounts
+        """):
+            uid = int(row["user_id"])
+            USER_LOCKED_AMOUNTS[uid] = {
+                "service_name": row["service_name"],
+                "total_price": row["total_price"],
+                "country": row["country"],
             }
 
         ABANDONED_DEADLINES.clear()
@@ -1357,6 +1456,28 @@ async def _exec_db_action(action: tuple):
                 _, user_id = action
                 await conn.execute(
                     "DELETE FROM user_bills WHERE user_id = $1",
+                    user_id,
+                )
+            elif kind == "locked_amount_set":
+                _, user_id, locked_data = action
+                await conn.execute(
+                    """
+                    INSERT INTO user_locked_amounts (user_id, service_name, total_price, country)
+                    VALUES ($1, $2, $3, $4)
+                    ON CONFLICT (user_id) DO UPDATE SET
+                        service_name = EXCLUDED.service_name,
+                        total_price = EXCLUDED.total_price,
+                        country = EXCLUDED.country
+                    """,
+                    user_id,
+                    locked_data.get("service_name", "Услуга"),
+                    int(round(float(locked_data.get("total_price", 0) or 0))),
+                    locked_data.get("country", "Россия"),
+                )
+            elif kind == "locked_amount_delete":
+                _, user_id = action
+                await conn.execute(
+                    "DELETE FROM user_locked_amounts WHERE user_id = $1",
                     user_id,
                 )
             elif kind == "abandoned_set":
@@ -1522,18 +1643,22 @@ def build_payment_keyboard(
 async def get_payment_context(user_id: int, state: FSMContext):
     data = await state.get_data()
     bill = USER_BILLS.get(user_id, {})
+    locked = USER_LOCKED_AMOUNTS.get(user_id, {})
     prof = USER_PROFILES.get(user_id, {})
     prob_data = (PROBLEM_USERS.get(user_id) or {}).get("data") or {}
 
     country = (
-        data.get("country")
+        locked.get("country")
+        or data.get("country")
         or bill.get("country")
         or prob_data.get("country")
         or USER_LAST_COUNTRY.get(user_id, "Россия")
     )
 
-    if bill:
-        total_price = bill.get("total_price", 100)
+    if locked and _normalize_price_value(locked.get("total_price")) is not None and float(locked.get("total_price")) > 0:
+        total_price = locked.get("total_price")
+    elif bill and _normalize_price_value(bill.get("total_price")) is not None and float(bill.get("total_price")) > 0:
+        total_price = bill.get("total_price")
     else:
         raw_price = (
             data.get("total_price")
@@ -1545,7 +1670,8 @@ async def get_payment_context(user_id: int, state: FSMContext):
         total_price = raw_price
 
     service_name = (
-        data.get("service_name")
+        locked.get("service_name")
+        or data.get("service_name")
         or bill.get("service_name")
         or prob_data.get("service_name")
         or prof.get("last_service")
@@ -2193,7 +2319,20 @@ async def _show_summary_step(
     base_service_price = data.get("service_price", 0)
     urg_price = data.get("urgency_price", 0)
     urgency = data.get("urgency") or "📅 2-5 дней"
-    total_price = (base_service_price + urg_price) if base_service_price > 0 else 0
+    computed_price = (base_service_price + urg_price) if base_service_price > 0 else 0
+
+    locked = USER_LOCKED_AMOUNTS.get(user_id)
+    if locked and _normalize_price_value(locked.get("total_price")) is not None and float(locked.get("total_price")) > 0:
+        total_price = locked.get("total_price")
+    else:
+        total_price = computed_price
+        if float(total_price) > 0:
+            _lock_user_amount(
+                user_id,
+                total_price,
+                service_name=data.get("service_name"),
+                country=data.get("country"),
+            )
 
     await state.update_data(
         total_price=total_price,
@@ -2363,6 +2502,7 @@ async def cmd_ban_user(message: Message, state: FSMContext):
         PROBLEM_USERS.pop(user_id, None)
         USER_BILLS.pop(user_id, None)
         queue_db(("bill_delete", user_id))
+        _clear_locked_amount(user_id)
         for t in TICKETS.values():
             if t.get("user_id") == user_id:
                 t["status"] = "🔒 Закрыто (бан)"
@@ -2436,6 +2576,7 @@ async def _set_order_status_and_notify(
         _clear_back_after_service_flags(target_user_id)
         USER_BILLS.pop(target_user_id, None)
         queue_db(("bill_delete", target_user_id))
+        _clear_locked_amount(target_user_id)
 
     try:
         await bot.send_message(
@@ -2733,6 +2874,7 @@ async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContex
     _touch_user_activity(user_id, callback.from_user.username)
     data = await state.get_data()
     bill = USER_BILLS.get(user_id) or {}
+    locked = USER_LOCKED_AMOUNTS.get(user_id) or {}
     prof = USER_PROFILES.get(user_id) or {}
     prob_data = (PROBLEM_USERS.get(user_id) or {}).get("data") or {}
 
@@ -2742,6 +2884,7 @@ async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContex
         or data.get("service_price") is not None
         or data.get("country")
         or bill
+        or locked
         or prob_data.get("service_name")
         or prob_data.get("total_price") is not None
         or prof.get("last_service")
@@ -2749,20 +2892,24 @@ async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContex
 
     if has_order_ctx:
         restored_country = (
-            data.get("country")
+            locked.get("country")
+            or data.get("country")
             or bill.get("country")
             or prob_data.get("country")
             or USER_LAST_COUNTRY.get(user_id, "Россия")
         )
         restored_service = (
-            data.get("service_name")
+            locked.get("service_name")
+            or data.get("service_name")
             or bill.get("service_name")
             or prob_data.get("service_name")
             or prof.get("last_service")
             or "Услуга"
         )
-        if bill:
-            restored_price = bill.get("total_price", 100)
+        if locked and _normalize_price_value(locked.get("total_price")) is not None and float(locked.get("total_price")) > 0:
+            restored_price = locked.get("total_price")
+        elif bill and _normalize_price_value(bill.get("total_price")) is not None and float(bill.get("total_price")) > 0:
+            restored_price = bill.get("total_price")
         else:
             raw_fallback = (
                 data.get("total_price")
@@ -4359,6 +4506,7 @@ async def process_special_order_submit(callback: CallbackQuery, state: FSMContex
     _clear_back_after_service_flags(user_id)
     USER_BILLS.pop(user_id, None)
     queue_db(("bill_delete", user_id))
+    _clear_locked_amount(user_id)
     _track_user_step(user_id, "paid", user.username, service_name=service_name)
     _record_problem_user(
         user_id=user_id,
@@ -4441,13 +4589,16 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
     await state.set_state(OrderForm.payment)
     await _push_nav_step(state, "payment")
     _track_user_step(user_id, "payment", callback.from_user.username)
-    _, _, _, _, total_price, service_name = (
+    _, country, _, _, total_price, service_name = (
         await get_payment_context(user_id, state)
     )
 
-    if service_name.strip().lower() == "особый заказ" and user_id not in USER_BILLS:
+    if service_name.strip().lower() == "особый заказ" and user_id not in USER_BILLS and user_id not in USER_LOCKED_AMOUNTS:
         await process_special_order_submit(callback, state)
         return
+
+    if float(total_price) > 0:
+        _lock_user_amount(user_id, total_price, service_name=service_name, country=country)
 
     remind_at = datetime.datetime.now() + datetime.timedelta(minutes=20)
     queue_db(("abandoned_set", user_id, remind_at))
@@ -4489,11 +4640,12 @@ async def _render_direct_crypto_payment(
     _track_user_step(user_id, "payment_method", callback.from_user.username)
     await state.update_data(payment_method=method_code, crypto_network=network_label)
 
-    _, _, _, _, total_price, service_name = await get_payment_context(
+    _, country, _, _, total_price, service_name = await get_payment_context(
         user_id, state
     )
     if float(total_price) <= 0:
         total_price = 100
+    _lock_user_amount(user_id, total_price, service_name=service_name, country=country)
 
     address = get_next_crypto(net_key)
     if not address:
@@ -4571,11 +4723,12 @@ async def process_pay_cryptobot(callback: CallbackQuery, state: FSMContext):
     user_id = callback.from_user.id
     _track_user_step(user_id, "payment_method", callback.from_user.username)
     await state.update_data(payment_method="cryptobot")
-    _, _, _, _, total_price, service_name = await get_payment_context(
+    _, country, _, _, total_price, service_name = await get_payment_context(
         user_id, state
     )
     if float(total_price) <= 0:
         total_price = 100
+    _lock_user_amount(user_id, total_price, service_name=service_name, country=country)
 
     pay_url, inv_id = await create_cryptobot_invoice(float(total_price), "Оплата услуг")
     if not pay_url:
@@ -4658,6 +4811,7 @@ async def process_cryptobot_check(callback: CallbackQuery, state: FSMContext):
     ))
     USER_BILLS.pop(user.id, None)
     queue_db(("bill_delete", user.id))
+    _clear_locked_amount(user.id)
 
     order_details = _build_order_details_text(
         data, country, service_desc, total_price
@@ -4764,6 +4918,7 @@ async def process_receipt_photo(message: Message, state: FSMContext):
     ))
     USER_BILLS.pop(user.id, None)
     queue_db(("bill_delete", user.id))
+    _clear_locked_amount(user.id)
 
     order_details = _build_order_details_text(
         data, country, service_desc, total_price
