@@ -31,13 +31,13 @@ CRYPTO_BOT_TOKEN = os.getenv("CRYPTO_BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 try:
-    STARS_PAYOUT_USD_PER_STAR = float(os.getenv("STARS_PAYOUT_USD_PER_STAR", "0.013"))
+    STARS_PAYOUT_USD_PER_STAR = float(os.getenv("STARS_PAYOUT_USD_PER_STAR", "0.024"))
     if STARS_PAYOUT_USD_PER_STAR <= 0:
-        STARS_PAYOUT_USD_PER_STAR = 0.013
+        STARS_PAYOUT_USD_PER_STAR = 0.024
 except ValueError:
-    STARS_PAYOUT_USD_PER_STAR = 0.013
+    STARS_PAYOUT_USD_PER_STAR = 0.024
 
-STARS_INVOICE_MAX_USD = 1000.0
+STARS_INVOICE_MAX_USD = 1500.0
 
 if not BOT_TOKEN:
     raise ValueError("❌ BOT_TOKEN не найден!")
@@ -4807,9 +4807,9 @@ async def process_pay_stars(callback: CallbackQuery, state: FSMContext):
     split_notice = ""
     if invoices_count > 1:
         split_notice = (
-            "\n\n⚠️ <b>Внимание — дробление платежа (лимит 1000$ за один счёт):</b>\n"
-            f"Сумма заказа превышает 1000$, поэтому в Telegram действует ограничение на максимальный размер одного платежа. "
-            f"Для оплаты всей суммы сформировано <b>{invoices_count} счетов</b> (максимум до 1000$ за один счёт) — "
+            "\n\n⚠️ <b>Внимание — дробление платежа (лимит 1500$ за один счёт):</b>\n"
+            f"Сумма заказа превышает 1500$, поэтому в Telegram действует ограничение на максимальный размер одного платежа. "
+            f"Для оплаты всей суммы сформировано <b>{invoices_count} счетов</b> (максимум до 1500$ за один счёт) — "
             f"пожалуйста, оплатите каждый счёт по очереди."
         )
 
