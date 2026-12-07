@@ -1677,7 +1677,7 @@ def build_payment_keyboard(
     rows = [
         [
             InlineKeyboardButton(
-                text="🤖 Cryptobot",
+                text="🤖 CryptoBot",
                 callback_data="pay_cryptobot",
                 style="primary",
             )
