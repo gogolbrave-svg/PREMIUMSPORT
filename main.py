@@ -1691,7 +1691,7 @@ def build_payment_keyboard(
         ],
         [
             InlineKeyboardButton(
-                text="🌐 USDT TRC20",
+                text="♦️ USDT TRC20",
                 callback_data="pay_crypto_trc20",
                 style="primary",
             )
