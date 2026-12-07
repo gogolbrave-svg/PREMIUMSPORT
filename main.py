@@ -236,7 +236,7 @@ PAYMENT_STAGE_HEADERS = {
     "crypto_ton": _build_step_header("05", "ОПЛАТА В КРИПТЕ (USDT TON)", 14, 100),
     "crypto_trc20": _build_step_header("05", "ОПЛАТА В КРИПТЕ (TRC20)", 14, 100),
     "cryptobot": _build_step_header("05", "ОПЛАТА ЧЕРЕЗ CRYPTOBOT", 14, 100),
-    "stars": _build_step_header("05", "ОПЛАТА TELEGRAM STARS", 14, 100),
+    "stars": _build_step_header("05", "ОПЛАТА В TELEGRAM STARS", 14, 100),
 }
 
 
