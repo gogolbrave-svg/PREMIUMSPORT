@@ -3897,7 +3897,7 @@ async def scheduled_broadcast(bot: Bot):
                         inline_keyboard=[
                             [
                                 InlineKeyboardButton(
-                                    text="✨ Оформить со скидкой",
+                                    text="✨ Оформить заказ",
                                     callback_data="start_order",
                                     style="danger",
                                 )
