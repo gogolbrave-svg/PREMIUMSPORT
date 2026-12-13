@@ -38,7 +38,7 @@ if not BOT_TOKEN:
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# --- Кастомные эмодзи Telegram (опционально через .env) ---
+# --- Кастомные эмодзи Telegram (через .env / Variables) ---
 CUSTOM_EMOJIS = {
     "brand": os.getenv("EMOJI_BRAND_ID", "").strip(),
     "order": os.getenv("EMOJI_ORDER_ID", "").strip(),
@@ -54,10 +54,15 @@ CUSTOM_EMOJIS = {
 
 
 def icon(key: str, fallback: str) -> str:
-    eid = CUSTOM_EMOJIS.get(key)
-    if eid:
-        return f'<tg-emoji emoji-id="{eid}">{fallback}</tg-emoji>'
-    return fallback
+  eid = CUSTOM_EMOJIS.get(key)
+  if eid and eid.isdigit():
+    return f'<tg-emoji emoji-id="{eid}">{fallback}</tg-emoji>'
+  return fallback
+
+
+def btn_emoji(key: str) -> str | None:
+  eid = CUSTOM_EMOJIS.get(key)
+  return eid if (eid and eid.isdigit()) else None
 
 
 # --- Финансы и лимиты ---
@@ -1595,31 +1600,55 @@ async def _full_reset_user_session(user_id: int, state: FSMContext, username: st
 
 # --- Главное меню ---
 async def show_main_menu(event: Message | CallbackQuery, state: FSMContext):
-    user_id = event.from_user.id
-    if user_id in BANNED_USERS:
-        return
-    await _save_order_draft(user_id, state)
-    await state.clear()
-    _clear_locked_amount(user_id)
-    _clear_back_after_service_flags(user_id)
-    _touch_user_activity(user_id, event.from_user.username)
+  user_id = event.from_user.id
+  if user_id in BANNED_USERS:
+    return
+  await _save_order_draft(user_id, state)
+  await state.clear()
+  _clear_locked_amount(user_id)
+  _clear_back_after_service_flags(user_id)
+  _touch_user_activity(user_id, event.from_user.username)
 
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="▸ Новый заказ", callback_data="start_order", style="danger")],
-            [
-                InlineKeyboardButton(text="▪ Заказы", callback_data="my_orders", style="primary"),
-                InlineKeyboardButton(text="◆ Гарантия", callback_data="reputation", style="primary"),
-            ],
-            [InlineKeyboardButton(text="◈ Поддержка", callback_data="contact_admin", style="danger")],
-        ]
-    )
-    text = (
-        f"{icon('brand', '◆')} <b>ARENA SHOP · SPORT</b>\n"
-        f"<i>Конфиденциально · Быстро · 24/7</i>\n\n"
-        f"Выберите раздел ниже:"
-    )
-    await render_step(event, state, "main.jpg", text, keyboard)
+  keyboard = InlineKeyboardMarkup(
+      inline_keyboard=[
+          [
+              InlineKeyboardButton(
+                  text="Новый заказ",
+                  callback_data="start_order",
+                  style="danger",
+                  icon_custom_emoji_id=btn_emoji("order"),
+              )
+          ],
+          [
+              InlineKeyboardButton(
+                  text="Заказы",
+                  callback_data="my_orders",
+                  style="primary",
+                  icon_custom_emoji_id=btn_emoji("orders"),
+              ),
+              InlineKeyboardButton(
+                  text="Гарантия",
+                  callback_data="reputation",
+                  style="primary",
+                  icon_custom_emoji_id=btn_emoji("shield"),
+              ),
+          ],
+          [
+              InlineKeyboardButton(
+                  text="Поддержка",
+                  callback_data="contact_admin",
+                  style="danger",
+                  icon_custom_emoji_id=btn_emoji("support"),
+              )
+          ],
+      ]
+  )
+  text = (
+      f"{icon('brand', '◆')} <b>ARENA SHOP · SPORT</b>\n"
+      f"<i>Конфиденциально · Быстро · 24/7</i>\n\n"
+      f"Выберите раздел ниже:"
+  )
+  await render_step(event, state, "main.jpg", text, keyboard)
 
 
 # --- Навигация по шагам заказа ---
