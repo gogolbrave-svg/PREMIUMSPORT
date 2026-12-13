@@ -1,3 +1,5 @@
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
 import asyncio
 import datetime
 import logging
@@ -1685,7 +1687,7 @@ async def _show_catalog_step(event: Message | CallbackQuery, state: FSMContext, 
     if record_history:
         await _push_nav_step(state, "service")
     await _save_order_draft(user_id, state)
-    text = f"{ORDER_STEP_BADGES['service']}\n\n<b>Каталог услуг</b>\nВыберите позицию:"
+    text = f"{ORDER_STEP_BADGES['service']}\n\n{icon('order', '▪')} <b>Каталог услуг</b>\nВыберите позицию:"
     await render_step(event, state, "catalog.jpg", text, build_catalog_keyboard())
 
 
@@ -1841,7 +1843,7 @@ async def _show_urgency_step(event: Message | CallbackQuery, state: FSMContext, 
             [InlineKeyboardButton(text="← Назад", callback_data="order_back_step", style="danger")],
         ]
     )
-    text = f"{ORDER_STEP_BADGES['urgency']}\n\n<b>Срочность</b>\nВыберите темп выполнения:"
+    text = f"{ORDER_STEP_BADGES['urgency']}\n\n{icon('clock', '◷')} <b>Срочность</b>\nВыберите темп выполнения:"
     await render_step(event, state, "urgency.jpg", text, kb)
 
 
@@ -3349,7 +3351,7 @@ async def ask_for_receipt(callback: CallbackQuery, state: FSMContext):
     await state.set_state(OrderForm.receipt)
     await _save_order_draft(callback.from_user.id, state)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Назад", callback_data="go_to_payment", style="primary")]])
-    await render_step(callback, state, "check.jpg", "Отправьте фото или файл чека об оплате.", kb)
+    await render_step(callback, state, "check.jpg", f"{icon('check', '✓')} Отправьте фото или файл чека об оплате.", kb)
 
 
 async def _handle_receipt_submission(message: Message, state: FSMContext, photo_id: str | None = None, document_id: str | None = None):
@@ -3458,7 +3460,7 @@ async def start_web_server():
 async def main():
     global BOT_INSTANCE, HTTP_SESSION
     await init_db()
-    bot = Bot(token=BOT_TOKEN)
+    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     BOT_INSTANCE = bot
     HTTP_SESSION = ClientSession(
         connector=TCPConnector(limit=64, limit_per_host=20, ttl_dns_cache=300),
