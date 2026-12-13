@@ -4961,6 +4961,12 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "pay_card")
 async def process_pay_card(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
+    loader_msg = None
+    try:
+        loader_msg = await callback.message.answer("⏳")
+    except Exception:
+        pass
+
     user = callback.from_user
     user_id = user.id
     data, country, _, _, total_price, service_name = await get_payment_context(
