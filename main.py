@@ -3722,6 +3722,7 @@ async def process_staff_card_requisites(message: Message, state: FSMContext):
     )
 
     try:
+        await message.bot.send_message(chat_id=uid, text="✅")
         await message.bot.send_message(
             chat_id=uid,
             text=client_msg,
