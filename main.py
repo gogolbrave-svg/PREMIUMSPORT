@@ -37,7 +37,7 @@ except ValueError:
     STARS_PAYOUT_USD_PER_STAR = 0.0171
 
 STARS_INVOICE_MAX_USD = 1500.0
-CARD_SPLIT_LIMIT_USD = 1200.0
+CARD_SPLIT_LIMIT_USD = 1000.0
 
 # Курсы валют к 1 USD по странам (настраиваются через переменные окружения при необходимости)
 COUNTRY_CURRENCY_CONFIG = {
@@ -3694,7 +3694,7 @@ async def process_staff_card_requisites(message: Message, state: FSMContext):
     if cp.get("is_split") and len(chunks) > 1:
         split_block = (
             f"\n🔀 <b>Дробление платежа: часть {active_part} из {len(chunks)}</b> "
-            f"(лимит части — до 1200$)\n"
+            f"(лимит части — до 1000$)\n"
         )
 
     client_msg = (
@@ -5015,7 +5015,7 @@ async def process_pay_card(callback: CallbackQuery, state: FSMContext):
             for i, c_usd in enumerate(chunks_usd, 1)
         )
         split_client_note = (
-            f"\n\n🔀 <b>Дробление платежа (лимит 1200$ за часть):</b>\n"
+            f"\n\n🔀 <b>Дробление платежа (лимит 1000$ за часть):</b>\n"
             f"{parts_preview}\n"
             f"Реквизиты будут выдаваться по очереди — сначала для <b>{active_part}-го дробления</b>."
         )
