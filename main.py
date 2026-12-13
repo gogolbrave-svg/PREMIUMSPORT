@@ -3720,18 +3720,17 @@ async def process_staff_card_requisites(message: Message, state: FSMContext):
             ],
         ]
     )
-
-    try:
+try:
+        try:
+            await message.bot.send_message(chat_id=uid, text="✅")
+        except Exception:
+            pass
         await message.bot.send_message(
             chat_id=uid,
             text=client_msg,
             reply_markup=client_kb,
             parse_mode="HTML",
         )
-        try:
-            await message.bot.send_message(chat_id=uid, text="✅")
-        except Exception:
-            pass
         _arm_dialog_timer(message.bot, uid, staff_id=message.from_user.id)
         await message.reply(
             f"✅ Реквизиты (часть {active_part}/{len(chunks)}) отправлены клиенту <code>{uid}</code>.",
