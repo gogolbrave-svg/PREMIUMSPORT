@@ -1,71 +1,34 @@
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
 import asyncio
 import datetime
 import logging
-import math 
+import math
 import os
 import random
 import re
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.filters import Command, CommandStart 
+from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BotCommand,
     CallbackQuery,
-    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    InputMediaPhoto,
     LabeledPrice,
     Message,
     PreCheckoutQuery,
+    FSInputFile,
+    InputMediaPhoto,
 )
 from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
 import asyncpg
 from dotenv import load_dotenv
 
 load_dotenv()
-
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CRYPTO_BOT_TOKEN = os.getenv("CRYPTO_BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
 
-if not BOT_TOKEN:
-    raise ValueError("BOT_TOKEN не найден в окружении.")
-
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
-
-# --- Кастомные эмодзи Telegram (через .env / Variables) ---
-CUSTOM_EMOJIS = {
-    "brand": os.getenv("EMOJI_BRAND_ID", "").strip(),
-    "order": os.getenv("EMOJI_ORDER_ID", "").strip(),
-    "orders": os.getenv("EMOJI_ORDERS_ID", "").strip(),
-    "shield": os.getenv("EMOJI_SHIELD_ID", "").strip(),
-    "support": os.getenv("EMOJI_SUPPORT_ID", "").strip(),
-    "card": os.getenv("EMOJI_CARD_ID", "").strip(),
-    "stars": os.getenv("EMOJI_STARS_ID", "").strip(),
-    "cryptobot": os.getenv("EMOJI_CRYPTOBOT_ID", "").strip(),
-    "check": os.getenv("EMOJI_CHECK_ID", "").strip(),
-    "clock": os.getenv("EMOJI_CLOCK_ID", "").strip(),
-}
-
-
-def icon(key: str, fallback: str) -> str:
-  eid = CUSTOM_EMOJIS.get(key)
-  if eid and eid.isdigit():
-    return f'<tg-emoji emoji-id="{eid}">{fallback}</tg-emoji>'
-  return fallback
-
-
-def btn_emoji(key: str) -> str | None:
-  eid = CUSTOM_EMOJIS.get(key)
-  return eid if (eid and eid.isdigit()) else None
-
-
-# --- Финансы и лимиты ---
 try:
     STARS_PAYOUT_USD_PER_STAR = float(os.getenv("STARS_PAYOUT_USD_PER_STAR", "0.0171"))
     if STARS_PAYOUT_USD_PER_STAR <= 0:
@@ -76,13 +39,14 @@ except ValueError:
 STARS_INVOICE_MAX_USD = 1500.0
 CARD_SPLIT_LIMIT_USD = 900.0
 
+# Курсы валют к 1 USD по странам (настраиваются через переменные окружения при необходимости)
 COUNTRY_CURRENCY_CONFIG = {
     "Россия": {
         "code": "RUB",
         "symbol": "₽",
         "rate": float(os.getenv("RATE_USD_RUB", "82.97")),
-        "bank_example": "Т-Банк",
-        "req_example": "2200 7000 1234 5678",
+        "bank_example": "Тбанк",
+        "req_example": "2200 7000 1234 5678 или +7 999 123-45-67",
     },
     "Украина": {
         "code": "UAH",
@@ -96,7 +60,7 @@ COUNTRY_CURRENCY_CONFIG = {
         "symbol": "₸",
         "rate": float(os.getenv("RATE_USD_KZT", "470.41")),
         "bank_example": "Kaspi Bank",
-        "req_example": "4400 4300 1234 5678",
+        "req_example": "4400 4300 1234 5678 или +7 701 123-45-67",
     },
     "Беларусь": {
         "code": "BYN",
@@ -117,7 +81,7 @@ COUNTRY_CURRENCY_CONFIG = {
         "symbol": "сом",
         "rate": float(os.getenv("RATE_USD_KGS", "87.45")),
         "bank_example": "MBANK / О!Банк",
-        "req_example": "4177 0000 1234 5678",
+        "req_example": "4177 0000 1234 5678 или +996 555 123-456",
     },
     "Армения": {
         "code": "AMD",
@@ -188,7 +152,12 @@ def split_card_amount_usd(total_usd: float) -> list[float]:
     return chunks
 
 
-# --- Роли ---
+if not BOT_TOKEN:
+    raise ValueError("❌ BOT_TOKEN не найден!")
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
 admin_env = (os.getenv("ADMIN_ID") or "").strip()
 ADMIN_ID = int(admin_env) if admin_env.isdigit() else None
 
@@ -215,7 +184,6 @@ def get_staff_recipients() -> set[int]:
     return {uid for uid in (ADMIN_ID, MANAGER_ID) if uid is not None}
 
 
-# --- FSM ---
 class OrderForm(StatesGroup):
     service = State()
     debt_info = State()
@@ -247,19 +215,35 @@ class StaffDirectForm(StatesGroup):
     waiting_card_requisites = State()
 
 
-# --- Состояние в памяти (синхронизируется с PostgreSQL) ---
+# Базы данных в памяти (синхронизируются с PostgreSQL при наличии DATABASE_URL)
 USER_ORDERS = {}
 USER_LAST_COUNTRY = {}
 USER_BILLS = {}
-USER_LOCKED_AMOUNTS = {}
-KNOWN_USERS = {}
-USER_LAST_BROADCAST = {}
-ABANDONED_CHECKOUTS = {}
-ABANDONED_DEADLINES = {}
+USER_LOCKED_AMOUNTS = {}  # user_id -> {"total_price": ..., "service_name": ..., "country": ...}
+KNOWN_USERS = {}          # user_id -> last_seen
+USER_LAST_BROADCAST = {}  # user_id -> last_broadcast
+ABANDONED_CHECKOUTS = {}  # user_id -> asyncio.Task
+ABANDONED_DEADLINES = {}  # user_id -> datetime.datetime (remind_at)
 BANNED_USERS = set()
-BANNER_CACHE = {}
-BANNER_FILES_MAP = {}
+BANNER_CACHE = {}      # Кэш file_id баннеров для мгновенной загрузки
+BANNER_FILES_MAP = {}  # Кэш путей файлов из директории banners/
+
+# Состояние оплат картой и дроблений платежей:
+# user_id -> {
+#   "total_usd": float,
+#   "service_name": str,
+#   "country": str,
+#   "is_split": bool,
+#   "chunks_usd": list[float],
+#   "current_part": int,        # 1-based index
+#   "part_status": str,         # "waiting_requisites" | "waiting_payment" | "completed"
+#   "current_requisites": dict, # {"amount_str": ..., "bank": ..., "requisites": ...}
+#   "paid_parts": list[dict],
+#   "client_msg_id": int | None,
+# }
 CARD_PAYMENTS = {}
+
+# Трекинг активности клиентов, обращений и диалогов
 USER_PROFILES = {}
 USER_STEP_RANK = {}
 ACTIVE_DIALOGS = {}
@@ -309,34 +293,39 @@ def init_banners_map():
                 BANNER_FILES_MAP[name_without_ext] = full_path
 
 
-def get_banner_path(banner_name: str):
-    base_name = os.path.splitext(banner_name)[0].lower()
-    if not BANNER_FILES_MAP and os.path.exists("banners"):
-        init_banners_map()
-    path = BANNER_FILES_MAP.get(base_name)
-    if path and os.path.exists(path):
-        return path
-    return None
-
-
 STEP_LABELS = {
-    "catalog": "1. Каталог",
-    "debt_info": "2. Долг: детали",
-    "debt_wallet": "2. Долг: кошелёк",
-    "special_task": "2. Особый заказ",
-    "country": "3. Страна",
-    "target_location": "4. Локация",
+    "catalog": "1. Каталог услуг",
+    "debt_info": "2. Информация о долге",
+    "debt_wallet": "2. Кошелек для возврата долга",
+    "special_task": "2. Задача особого заказа",
+    "country": "3. Выбор страны",
+    "target_location": "4. Локация цели",
     "target_data": "5. Данные цели",
-    "photos": "6. Фото",
+    "photos": "6. Фото цели",
     "urgency": "7. Срочность",
-    "summary": "8. Сводка",
-    "payment": "9. Оплата",
-    "payment_method": "10. Способ оплаты",
-    "receipt": "11. Чек",
-    "paid": "12. Оформлено",
+    "summary": "8. Сводка заказа",
+    "payment": "9. Переход к оплате",
+    "payment_method": "10. Выбор способа оплаты / реквизитов",
+    "receipt": "11. Отправка чека",
+    "paid": "12. Оплачено / заявка отправлена",
 }
 
-STEP_RANKS = {k: i + 1 for i, k in enumerate(STEP_LABELS.keys())}
+STEP_RANKS = {
+    "catalog": 1,
+    "debt_info": 2,
+    "debt_wallet": 2,
+    "special_task": 2,
+    "country": 3,
+    "target_location": 4,
+    "target_data": 5,
+    "photos": 6,
+    "urgency": 7,
+    "summary": 8,
+    "payment": 9,
+    "payment_method": 10,
+    "receipt": 11,
+    "paid": 12,
+}
 
 
 def usd_to_stars_for_net_usd(net_usd: float) -> int:
@@ -358,32 +347,37 @@ def split_usd_into_invoices(total_usd: float) -> list[float]:
     return chunks
 
 
-def _build_step_bar(step_num: str, title: str, filled_blocks: int, pct: int) -> str:
-    total_blocks = 12
+def _build_step_header(step_num: str, title: str, filled_blocks: int, pct: int) -> str:
+    total_blocks = 14
     filled = max(1, min(total_blocks, filled_blocks))
-    bar = "■" * filled + "□" * (total_blocks - filled)
-    return f"<b>{step_num}/05 · {title}</b>  <code>{bar}</code> {pct}%"
+    bar = "▰" * filled + "▱" * (total_blocks - filled)
+    return (
+        f"❖ <b>ЭТАП {step_num} / 05 · {title}</b>\n"
+        f"<code>{bar}</code> <b>{pct}%</b>"
+    )
 
 
 PAYMENT_STAGE_HEADERS = {
-    "method": _build_step_bar("04", "ОПЛАТА", 9, 80),
-    "card": _build_step_bar("05", "КАРТА", 12, 100),
-    "cryptobot": _build_step_bar("05", "CRYPTOBOT", 12, 100),
-    "stars": _build_step_bar("05", "STARS", 12, 100),
+    "method": _build_step_header("04", "СПОСОБ ОПЛАТЫ", 11, 80),
+    "card": _build_step_header("05", "ОПЛАТА КАРТОЙ", 14, 100),
+    "cryptobot": _build_step_header("05", "ОПЛАТА ЧЕРЕЗ CRYPTOBOT", 14, 100),
+    "stars": _build_step_header("05", "ОПЛАТА В TELEGRAM STARS", 14, 100),
 }
 
+
 ORDER_STEP_BADGES = {
-    "service": _build_step_bar("01", "УСЛУГА", 2, 20),
-    "debt_info": _build_step_bar("01", "ДОЛГ", 3, 25),
-    "debt_wallet": _build_step_bar("01", "КОШЕЛЁК", 3, 30),
-    "special_task": _build_step_bar("01", "ЗАДАЧА", 3, 28),
-    "country": _build_step_bar("02", "СТРАНА", 5, 40),
-    "target_location": _build_step_bar("02", "ЛОКАЦИЯ", 6, 50),
-    "target_data": _build_step_bar("03", "ЦЕЛЬ", 7, 60),
-    "photos": _build_step_bar("03", "ФОТО", 8, 68),
-    "urgency": _build_step_bar("03", "СРОЧНОСТЬ", 9, 75),
-    "summary": _build_step_bar("04", "СВОДКА", 10, 85),
+    "service": _build_step_header("01", "ВЫБОР УСЛУГИ", 3, 20),
+    "debt_info": _build_step_header("01", "ДЕТАЛИ ДОЛГА", 4, 25),
+    "debt_wallet": _build_step_header("01", "КОШЕЛЁК ВОЗВРАТА", 4, 30),
+    "special_task": _build_step_header("01", "ОПИСАНИЕ ЗАДАЧИ", 4, 28),
+    "country": _build_step_header("02", "ВЫБОР СТРАНЫ", 6, 40),
+    "target_location": _build_step_header("02", "ЛОКАЦИЯ ЦЕЛИ", 7, 50),
+    "target_data": _build_step_header("03", "ДАННЫЕ ЦЕЛИ", 8, 60),
+    "photos": _build_step_header("03", "ФОТО МАТЕРИАЛЫ", 9, 65),
+    "urgency": _build_step_header("03", "СРОЧНОСТЬ", 10, 72),
+    "summary": _build_step_header("04", "ПОДТВЕРЖДЕНИЕ", 11, 80),
 }
+
 
 _DRAFT_KEYS = (
     "service_name",
@@ -462,23 +456,49 @@ def _normalize_price_value(val):
     return int(num) if num.is_integer() else round(num, 2)
 
 
-def _lock_user_amount(user_id: int, amount, service_name: str | None = None, country: str | None = None):
+def _lock_user_amount(
+    user_id: int,
+    amount,
+    service_name: str | None = None,
+    country: str | None = None,
+):
     if user_id in BANNED_USERS:
         return
     norm = _normalize_price_value(amount)
     if norm is None or float(norm) <= 0:
         return
+    locked_price = norm
+    locked_service = service_name or (USER_PROFILES.get(user_id) or {}).get("last_service") or "Услуга"
+    locked_country = country or USER_LAST_COUNTRY.get(user_id, "Россия")
     payload = {
-        "total_price": norm,
-        "service_name": service_name or (USER_PROFILES.get(user_id) or {}).get("last_service") or "Услуга",
-        "country": country or USER_LAST_COUNTRY.get(user_id, "Россия"),
+        "total_price": locked_price,
+        "service_name": locked_service,
+        "country": locked_country,
     }
     USER_LOCKED_AMOUNTS[user_id] = payload
     queue_db(("locked_amount_set", user_id, dict(payload)))
 
 
-def _overwrite_locked_amount(user_id: int, amount, service_name: str | None = None, country: str | None = None):
-    _lock_user_amount(user_id, amount, service_name, country)
+def _overwrite_locked_amount(
+    user_id: int,
+    amount,
+    service_name: str | None = None,
+    country: str | None = None,
+):
+    if user_id in BANNED_USERS:
+        return
+    norm = _normalize_price_value(amount)
+    if norm is None or float(norm) <= 0:
+        return
+    locked_service = service_name or (USER_PROFILES.get(user_id) or {}).get("last_service") or "Услуга"
+    locked_country = country or USER_LAST_COUNTRY.get(user_id, "Россия")
+    payload = {
+        "total_price": norm,
+        "service_name": locked_service,
+        "country": locked_country,
+    }
+    USER_LOCKED_AMOUNTS[user_id] = payload
+    queue_db(("locked_amount_set", user_id, dict(payload)))
 
 
 def _clear_locked_amount(user_id: int):
@@ -489,6 +509,62 @@ def _clear_locked_amount(user_id: int):
 def _clear_user_bill(user_id: int):
     USER_BILLS.pop(user_id, None)
     queue_db(("bill_delete", user_id))
+
+
+async def _stage_handler(
+    event: Message | CallbackQuery,
+    state: FSMContext,
+    stage_key: str,
+    text: str,
+    reply_markup: InlineKeyboardMarkup,
+    banner_name: str = "payment.jpg",
+    service_name: str | None = None,
+):
+    user_id = event.from_user.id
+    username = event.from_user.username
+    if stage_key == "method":
+        _track_user_step(user_id, "payment", username, service_name=service_name)
+        await state.set_state(OrderForm.payment)
+    else:
+        _track_user_step(user_id, "payment_method", username, service_name=service_name)
+    await _save_order_draft(user_id, state)
+    header = PAYMENT_STAGE_HEADERS.get(stage_key, PAYMENT_STAGE_HEADERS["method"])
+    full_text = f"{header}\n\n{text}" if text else header
+    await render_step(event, state, banner_name, full_text, reply_markup)
+
+
+@router.callback_query(F.data.startswith("stage_step_"))
+async def cb_stage_step(callback: CallbackQuery, state: FSMContext):
+    await _fast_answer_cb(callback)
+    stage_key = callback.data.removeprefix("stage_step_")
+    if stage_key == "method":
+        await process_go_to_payment(callback, state)
+    elif stage_key == "card":
+        await process_pay_card(callback, state)
+    elif stage_key == "cryptobot":
+        await process_pay_cryptobot(callback, state)
+    elif stage_key == "stars":
+        await process_pay_stars(callback, state)
+    else:
+        await process_go_to_payment(callback, state)
+
+
+async def _push_nav_step(state: FSMContext, step_name: str):
+    data = await state.get_data()
+    history = list(data.get("nav_history") or [])
+    if not history or history[-1] != step_name:
+        history.append(step_name)
+    await state.update_data(nav_history=history)
+
+
+async def _pop_nav_step(state: FSMContext, current_step_name: str | None = None) -> str | None:
+    data = await state.get_data()
+    history = list(data.get("nav_history") or [])
+    while history and history[-1] == current_step_name:
+        history.pop()
+    prev_step = history.pop() if history else None
+    await state.update_data(nav_history=history)
+    return prev_step
 
 
 def _format_num(val: float | int) -> str:
@@ -502,17 +578,30 @@ def _is_paid_client_order(order_data: dict) -> bool:
     status_low = (order_data.get("status") or "").strip().lower()
     if not status_low:
         return False
-    if any(unpaid in status_low for unpaid in ("счет", "счёт", "расчет", "расчёт", "не оплач", "брошен")):
+    if any(unpaid_mark in status_low for unpaid_mark in ("счет", "счёт", "расчет", "расчёт", "не оплач", "брошен")):
         return False
-    paid_marks = ("оплачено", "оплачен", "проверки чека", "в работе", "выполнен", "оформлен")
+    paid_marks = (
+        "оплачено",
+        "оплачен",
+        "проверки чека",
+        "в работе",
+        "выполнен",
+        "оформлен",
+    )
     return any(mark in status_low for mark in paid_marks)
 
 
 def _get_client_paid_orders(user_id: int) -> list[dict]:
-    return [o for o in (USER_ORDERS.get(user_id) or []) if _is_paid_client_order(o)]
+    raw_orders = USER_ORDERS.get(user_id) or []
+    return [o for o in raw_orders if _is_paid_client_order(o)]
 
 
-def _track_user_step(user_id: int, step_key: str, username: str | None = None, service_name: str | None = None):
+def _track_user_step(
+    user_id: int,
+    step_key: str,
+    username: str | None = None,
+    service_name: str | None = None,
+):
     if user_id in BANNED_USERS:
         return
     now_dt = datetime.datetime.now()
@@ -538,34 +627,19 @@ def _track_user_step(user_id: int, step_key: str, username: str | None = None, s
         prof["last_service"] = service_name
 
     new_rank = STEP_RANKS.get(step_key, 0)
-    if new_rank >= USER_STEP_RANK.get(user_id, 0):
+    old_rank = USER_STEP_RANK.get(user_id, 0)
+    if new_rank >= old_rank:
         USER_STEP_RANK[user_id] = new_rank
         prof["max_step"] = STEP_LABELS.get(step_key, step_key)
 
 
-def _touch_user_activity(user_id: int, username: str | None = None):
-    _track_user_step(user_id, "catalog", username) if user_id not in USER_PROFILES else None
-    if user_id in BANNED_USERS:
-        return
-    now_dt = datetime.datetime.now()
-    KNOWN_USERS[user_id] = now_dt
-    queue_db(("known_user", user_id, now_dt, username))
-    prof = USER_PROFILES.setdefault(
-        user_id,
-        {
-            "username": username,
-            "first_seen": now_dt,
-            "last_seen": now_dt,
-            "last_service": None,
-            "max_step": STEP_LABELS.get("catalog"),
-        },
-    )
-    if username:
-        prof["username"] = username
-    prof["last_seen"] = now_dt
-
-
-def _record_problem_user(user_id: int, kind: str, step_label: str, query_text: str = "", data: dict | None = None):
+def _record_problem_user(
+    user_id: int,
+    kind: str,
+    step_label: str,
+    query_text: str = "",
+    data: dict | None = None,
+):
     if user_id in BANNED_USERS:
         return
     clean_data = {}
@@ -588,9 +662,9 @@ def _get_latest_order_status(user_id: int) -> str:
     if orders:
         return orders[-1].get("status") or "— Нет заказов"
     if user_id in USER_BILLS:
-        return "Выставлен счёт"
+        return "🧾 Выставлен счет (ожидает оплаты)"
     if user_id in USER_LOCKED_AMOUNTS:
-        return "Сумма зафиксирована"
+        return "💵 Сумма зафиксирована (ожидает оплаты)"
     return "— Нет заказов"
 
 
@@ -598,12 +672,21 @@ def _format_user_summary_block(user_id: int, data: dict | None = None) -> str:
     prof = USER_PROFILES.get(user_id, {})
     uname = prof.get("username")
     user_tag = f"@{uname}" if uname else "без @username"
+    first_seen = prof.get("first_seen")
     last_seen = prof.get("last_seen") or KNOWN_USERS.get(user_id)
-    last_str = last_seen.strftime("%d.%m.%Y %H:%M") if isinstance(last_seen, datetime.datetime) else "сейчас"
+    first_str = (
+        first_seen.strftime("%d.%m.%Y %H:%M")
+        if isinstance(first_seen, datetime.datetime)
+        else "неизвестно"
+    )
+    last_str = (
+        last_seen.strftime("%d.%m.%Y %H:%M")
+        if isinstance(last_seen, datetime.datetime)
+        else "сейчас"
+    )
     bill = USER_BILLS.get(user_id) or {}
     locked = USER_LOCKED_AMOUNTS.get(user_id) or {}
     last_order = USER_ORDERS.get(user_id)[-1] if USER_ORDERS.get(user_id) else {}
-
     service_val = (
         (data or {}).get("service_name")
         or locked.get("service_name")
@@ -612,35 +695,45 @@ def _format_user_summary_block(user_id: int, data: dict | None = None) -> str:
         or last_order.get("service_name")
         or "не выбрана"
     )
+    max_step = prof.get("max_step") or STEP_LABELS.get("catalog")
+    order_status = _get_latest_order_status(user_id)
+    orders_count = len(USER_ORDERS.get(user_id, []))
+
     price_val = locked.get("total_price")
     if price_val in (None, 0):
-        price_val = (data or {}).get("total_price") or (data or {}).get("service_price") or bill.get("total_price") or last_order.get("total_price")
+        price_val = (data or {}).get("total_price")
+    if price_val in (None, 0):
+        price_val = (data or {}).get("service_price") or bill.get("total_price") or last_order.get("total_price")
 
     lines = [
-        "<b>Карточка клиента</b>",
+        "📋 <b>Сводка по клиенту и заказу:</b>",
         f"• Клиент: {user_tag} | ID: <code>{user_id}</code>",
         f"• Услуга: <b>{service_val}</b>",
-        f"• Этап: <b>{prof.get('max_step') or STEP_LABELS['catalog']}</b> | Статус: <b>{_get_latest_order_status(user_id)}</b>",
-        f"• Активность: <b>{last_str}</b> | Заказов: <b>{len(USER_ORDERS.get(user_id, []))}</b>",
+        f"• Этап: <b>{max_step}</b> | Статус заказа: <b>{order_status}</b>",
+        f"• Первый вход: <b>{first_str}</b> | Активность: <b>{last_str}</b>",
+        f"• Заказов в истории: <b>{orders_count}</b>",
     ]
     if data:
-        for field, label in (
-            ("country", "Страна"),
-            ("target_location", "Локация"),
-            ("target_data", "Цель"),
-            ("debt_info", "Долг"),
-            ("debt_wallet", "Кошелёк"),
-            ("special_task", "Задача"),
-            ("urgency", "Срочность"),
-        ):
-            if data.get(field):
-                lines.append(f"• {label}: <b>{data[field]}</b>" if field in ("country", "urgency") else f"• {label}: {data[field]}")
+        if data.get("country"):
+            lines.append(f"• Страна: <b>{data.get('country')}</b>")
+        if data.get("target_location"):
+            lines.append(f"• Локация: {data.get('target_location')}")
+        if data.get("target_data"):
+            lines.append(f"• Данные цели: {data.get('target_data')}")
+        if data.get("debt_info"):
+            lines.append(f"• Детали возврата долга: {data.get('debt_info')}")
+        if data.get("debt_wallet"):
+            lines.append(f"• Кошелек возврата: {data.get('debt_wallet')}")
+        if data.get("special_task"):
+            lines.append(f"• Детали особого заказа: {data.get('special_task')}")
+        if data.get("urgency"):
+            lines.append(f"• Срочность: <b>{data.get('urgency')}</b>")
     if price_val and float(price_val) > 0:
         lines.append(f"• Сумма: <b>{_format_num(price_val)}$</b>")
     return "\n".join(lines)
 
 
-# --- Проверка запрещённых ссылок и криптоадресов для менеджера ---
+# === ЗАПРЕТ ССЫЛОК И КРИПТОАДРЕСОВ ДЛЯ МЕНЕДЖЕРА (КАРТЫ И ТЕЛЕФОНЫ РАЗРЕШЕНЫ ДЛЯ РЕКВИЗИТОВ) ===
 _URL_PATTERN = re.compile(
     r"(?:https?://|www\.|t\.me/|telegram\.me/|telegra\.ph/|[a-zA-Z0-9-]+\.(?:ru|com|net|org|io|me|to|cc|gg|pro|info|biz|xyz|ua|kz|by)(?:/[^\s]*)?)",
     re.IGNORECASE,
@@ -654,17 +747,23 @@ _CRYPTO_PATTERNS = [
 ]
 
 
+def _normalize_for_requisite_check(text: str) -> str:
+    collapsed = re.sub(r"[\s\-\._,:/\\|()\[\]]+", "", text)
+    return f"{text}\n{collapsed}"
+
+
 def find_forbidden_requisites_for_manager(text: str, allow_card_requisites: bool = False) -> str | None:
     if not text:
         return None
     if _URL_PATTERN.search(text):
         return "ссылка"
-    collapsed = re.sub(r"[\s\-\._,:/\\|()\[\]]+", "", text)
-    combined = f"{text}\n{collapsed}"
+
+    combined_text = _normalize_for_requisite_check(text)
     for pat in _CRYPTO_PATTERNS:
-        m = pat.search(combined)
+        m = pat.search(combined_text)
         if m:
             return f"адрес криптокошелька ({m.group(0)})"
+
     return None
 
 
@@ -678,7 +777,8 @@ def _resolve_target_user_id(raw_target: str) -> int | None:
     if not uname:
         return None
     for uid, prof in USER_PROFILES.items():
-        if (prof.get("username") or "").strip().lower() == uname:
+        prof_uname = (prof.get("username") or "").strip().lower()
+        if prof_uname and prof_uname == uname:
             return int(uid)
     return None
 
@@ -724,7 +824,7 @@ def _has_active_unpaid_item(user_id: int) -> bool:
     return False
 
 
-# --- Автозакрытие диалога через 1 час ---
+# === АВТОЗАКРЫТИЕ ОБРАЩЕНИЯ У КЛИЕНТА ЧЕРЕЗ 1 ЧАС ===
 def _cancel_dialog_timer(user_id: int):
     dlg = ACTIVE_DIALOGS.get(user_id)
     if dlg and dlg.get("task"):
@@ -734,7 +834,12 @@ def _cancel_dialog_timer(user_id: int):
 
 def _close_dialog_state(user_id: int):
     _cancel_dialog_timer(user_id)
-    ACTIVE_DIALOGS[user_id] = {"closed": True, "task": None, "expires_at": None, "last_staff_id": None}
+    ACTIVE_DIALOGS[user_id] = {
+        "closed": True,
+        "task": None,
+        "expires_at": None,
+        "last_staff_id": None,
+    }
 
 
 async def _auto_close_dialog_after_hour(bot: Bot, user_id: int, expires_at: datetime.datetime):
@@ -742,20 +847,24 @@ async def _auto_close_dialog_after_hour(bot: Bot, user_id: int, expires_at: date
         delay = max(0.0, (expires_at - datetime.datetime.now()).total_seconds())
         if delay > 0:
             await asyncio.sleep(delay)
+
         if user_id in BANNED_USERS:
             _close_dialog_state(user_id)
             return
+
         dlg = ACTIVE_DIALOGS.get(user_id)
         if not dlg or dlg.get("closed"):
             return
         if dlg.get("expires_at") and dlg["expires_at"] > datetime.datetime.now():
             return
+
         dlg["closed"] = True
         dlg["task"] = None
+
         try:
             await bot.send_message(
                 chat_id=user_id,
-                text="Обращение закрыто автоматически спустя 1 час.",
+                text="⏳ <b>Обращение автоматически закрыто по истечении 1 часа.</b>",
                 parse_mode="HTML",
             )
         except Exception:
@@ -770,15 +879,28 @@ def _arm_dialog_timer(bot: Bot, user_id: int, staff_id: int | None = None):
     _cancel_dialog_timer(user_id)
     expires_at = datetime.datetime.now() + datetime.timedelta(hours=1)
     task = asyncio.create_task(_auto_close_dialog_after_hour(bot, user_id, expires_at))
-    ACTIVE_DIALOGS[user_id] = {"closed": False, "task": task, "expires_at": expires_at, "last_staff_id": staff_id}
+    ACTIVE_DIALOGS[user_id] = {
+        "closed": False,
+        "task": task,
+        "expires_at": expires_at,
+        "last_staff_id": staff_id,
+    }
 
 
 def _build_client_send_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="↩ Ответить", callback_data="client_reply_manager", style="primary"),
-                InlineKeyboardButton(text="✕ Закрыть", callback_data="client_close_dialog", style="danger"),
+                InlineKeyboardButton(
+                    text="↩️💬 Ответить менеджеру",
+                    callback_data="client_reply_manager",
+                    style="primary",
+                ),
+                InlineKeyboardButton(
+                    text="🔒🏠 Закрыть обращение",
+                    callback_data="client_close_dialog",
+                    style="danger",
+                ),
             ]
         ]
     )
@@ -788,27 +910,39 @@ async def _deliver_send_message_to_client(
     bot: Bot,
     target_user_id: int,
     text_to_send: str,
-    prefix: str = "<b>Сообщение от менеджера</b>",
+    prefix: str = "💬 <b>Сообщение от менеджера:</b>",
     staff_id: int | None = None,
 ) -> tuple[bool, str]:
     if target_user_id in BANNED_USERS:
         return False, "Пользователь заблокирован"
     payload = f"{prefix}\n\n{text_to_send}"
     keyboard = _build_client_send_keyboard()
-    for attempt in range(2):
+    try:
+        await bot.send_message(
+            chat_id=target_user_id,
+            text=payload,
+            reply_markup=keyboard,
+            parse_mode="HTML",
+        )
+        _arm_dialog_timer(bot, target_user_id, staff_id=staff_id)
+        return True, ""
+    except Exception as first_err:
+        logger.warning(f"Повторная попытка отправки клиенту {target_user_id} после ошибки: {first_err}")
+        await asyncio.sleep(0.03)
         try:
-            await bot.send_message(chat_id=target_user_id, text=payload, reply_markup=keyboard, parse_mode="HTML")
+            await bot.send_message(
+                chat_id=target_user_id,
+                text=payload,
+                reply_markup=keyboard,
+                parse_mode="HTML",
+            )
             _arm_dialog_timer(bot, target_user_id, staff_id=staff_id)
             return True, ""
-        except Exception as err:
-            if attempt == 0:
-                await asyncio.sleep(0.03)
-            else:
-                return False, str(err)
-    return False, "Ошибка отправки"
+        except Exception as second_err:
+            return False, str(second_err)
 
 
-# --- Выставление счёта ---
+# === ВЫСТАВЛЕНИЕ СЧЕТА КЛИЕНТУ ===
 async def _issue_bill_to_client(
     bot: Bot,
     caller_id: int,
@@ -820,7 +954,9 @@ async def _issue_bill_to_client(
     if target_user_id in BANNED_USERS:
         return False, "Пользователь заблокирован"
 
-    amount_val = int(amount_usd) if amount_usd.is_integer() else round(amount_usd, 2)
+    amount_val = (
+        int(amount_usd) if amount_usd.is_integer() else round(amount_usd, 2)
+    )
     amount_str = _format_num(amount_val)
     country = USER_LAST_COUNTRY.get(target_user_id, "Россия")
 
@@ -831,7 +967,12 @@ async def _issue_bill_to_client(
         "curr_code": "USD",
         "curr_symbol": "$",
     }
-    _overwrite_locked_amount(target_user_id, amount_val, service_name=service_name, country=country)
+    _overwrite_locked_amount(
+        target_user_id,
+        amount_val,
+        service_name=service_name,
+        country=country,
+    )
     if caller_id == target_user_id:
         await caller_state.update_data(
             service_name=service_name,
@@ -842,12 +983,13 @@ async def _issue_bill_to_client(
         )
     await _save_order_draft(target_user_id, caller_state)
 
+    sum_line = f"💵 <b>Сумма к оплате: {amount_str}$</b>"
+
     bill_text = (
         f"{PAYMENT_STAGE_HEADERS['method']}\n\n"
-        f"<b>Счёт на оплату</b>\n"
-        f"• Услуга: <b>{service_name}</b>\n"
-        f"• Сумма: <b>{amount_str}$</b>\n\n"
-        f"Выберите способ оплаты:"
+        "⏳ <b>Оплата заказа</b>\n\n"
+        f"{sum_line}\n\n"
+        "Выберите способ оплаты ниже 👇"
     )
 
     remind_at = datetime.datetime.now() + datetime.timedelta(minutes=20)
@@ -860,20 +1002,30 @@ async def _issue_bill_to_client(
         try:
             banner_name = "payment.jpg"
             banner_path = get_banner_path(banner_name)
-            kb = build_payment_keyboard(back_callback="order_back_step")
             if banner_name in BANNER_CACHE:
                 sent_bill = await bot.send_photo(
-                    chat_id=target_user_id, photo=BANNER_CACHE[banner_name], caption=bill_text, reply_markup=kb, parse_mode="HTML"
+                    chat_id=target_user_id,
+                    photo=BANNER_CACHE[banner_name],
+                    caption=bill_text,
+                    reply_markup=build_payment_keyboard(back_callback="order_back_step"),
+                    parse_mode="HTML",
                 )
-            elif banner_path:
+            elif banner_path and os.path.exists(banner_path):
                 sent_bill = await bot.send_photo(
-                    chat_id=target_user_id, photo=FSInputFile(banner_path), caption=bill_text, reply_markup=kb, parse_mode="HTML"
+                    chat_id=target_user_id,
+                    photo=FSInputFile(banner_path),
+                    caption=bill_text,
+                    reply_markup=build_payment_keyboard(back_callback="order_back_step"),
+                    parse_mode="HTML",
                 )
                 if sent_bill.photo:
                     BANNER_CACHE[banner_name] = sent_bill.photo[-1].file_id
             else:
                 sent_bill = await bot.send_message(
-                    chat_id=target_user_id, text=bill_text, reply_markup=kb, parse_mode="HTML"
+                    chat_id=target_user_id,
+                    text=bill_text,
+                    reply_markup=build_payment_keyboard(back_callback="order_back_step"),
+                    parse_mode="HTML",
                 )
             last_err = ""
             break
@@ -887,23 +1039,38 @@ async def _issue_bill_to_client(
         if caller_id == target_user_id:
             await caller_state.update_data(bot_msg_id=sent_bill.message_id)
         _arm_dialog_timer(bot, target_user_id, staff_id=caller_id)
-        return True, f"Счёт на <b>{service_name}</b> (<b>{amount_str}$</b>) отправлен <code>{target_user_id}</code>."
-    return False, f"Ошибка отправки счёта <code>{target_user_id}</code>: {last_err}"
+        return True, (
+            f"✅ Счет на <b>{service_name}</b> (<b>{amount_str}$</b>) отправлен"
+            f" пользователю <code>{target_user_id}</code> (страна:"
+            f" <b>{country}</b>)."
+        )
+    return False, f"❌ Не удалось отправить счет пользователю <code>{target_user_id}</code>: {last_err}"
 
 
 def _parse_bill_input(raw_text: str, default_service: str = "Особый заказ") -> tuple[str, float] | tuple[None, str]:
     parts = raw_text.strip().split()
     if not parts:
-        return None, "Укажите услугу и сумму. Пример: <code>особый заказ 220$</code>"
-    raw_amount = parts[-1].replace("$", "").replace("usd", "").replace("USD", "").replace(",", ".").strip()
+        return None, "❌ Укажите услугу и сумму. Пример: <code>особый заказ 220$</code>"
+
+    raw_amount = (
+        parts[-1]
+        .replace("$", "")
+        .replace("usd", "")
+        .replace("USD", "")
+        .replace(",", ".")
+        .strip()
+    )
     try:
         amount_usd = float(raw_amount)
         if amount_usd <= 0:
             raise ValueError()
     except ValueError:
-        return None, "Некорректная сумма. Пример: <code>особый заказ 220$</code>"
+        return None, "❌ Некорректная сумма. Пример: <code>особый заказ 220$</code>"
+
     service_name = " ".join(parts[:-1]).strip() if len(parts) > 1 else default_service
-    return service_name or default_service, amount_usd
+    if not service_name:
+        service_name = default_service
+    return service_name, amount_usd
 
 
 def _build_card_requisite_guide(target_user_id: int, part_num: int | None = None) -> str:
@@ -911,7 +1078,7 @@ def _build_card_requisite_guide(target_user_id: int, part_num: int | None = None
     country = cp.get("country") or USER_LAST_COUNTRY.get(target_user_id, "Россия")
     curr_info = get_country_currency_info(country)
     symbol = curr_info.get("symbol", "₽")
-    bank_ex = curr_info.get("bank_example", "Т-Банк")
+    bank_ex = curr_info.get("bank_example", "Тбанк")
     req_ex = curr_info.get("req_example", "2200 7000 1234 5678")
 
     chunks = cp.get("chunks_usd") or []
@@ -921,29 +1088,39 @@ def _build_card_requisite_guide(target_user_id: int, part_num: int | None = None
     if is_split and chunks and 1 <= active_part <= len(chunks):
         chunk_usd = chunks[active_part - 1]
         _, chunk_local_str, _, _ = convert_usd_to_local(chunk_usd, country)
-        header_part = (
-            f"<b>Дробление {active_part} из {len(chunks)}</b> — "
-            f"<b>{_format_num(chunk_usd)}$</b> (~<b>{chunk_local_str} {symbol}</b>)\n\n"
+        split_header = (
+            f"🔀 <b>ДРОБЛЕНИЕ ПЛАТЕЖА — ДРОБЛЕНИЕ #{active_part} из {len(chunks)}</b>\n"
+            f"• Часть к оплате сейчас: <b>{_format_num(chunk_usd)}$</b> (~<b>{chunk_local_str} {symbol}</b>)\n"
+            f"• Введите реквизиты для <b>{active_part}-го дробления</b>\n\n"
         )
         default_sum = f"{chunk_local_str} {symbol}"
     else:
         total_usd = float(cp.get("total_usd") or 100)
         _, total_local_str, _, _ = convert_usd_to_local(total_usd, country)
-        header_part = f"Сумма ({_format_num(total_usd)}$): <b>{total_local_str} {symbol}</b>\n\n"
+        split_header = (
+            f"• Сумма по курсу ({_format_num(total_usd)}$): <b>{total_local_str} {symbol}</b>\n\n"
+        )
         default_sum = f"{total_local_str} {symbol}"
 
     return (
-        f"<b>Реквизиты по карте · ID <code>{target_user_id}</code></b>\n"
-        f"Страна: <b>{country}</b>\n"
-        f"{header_part}"
-        f"Отправьте одним сообщением:\n"
+        f"💳 <b>Выставление реквизитов для оплаты картой (ID: <code>{target_user_id}</code>)</b>\n"
+        f"• Страна клиента: <b>{country}</b>\n"
+        f"{split_header}"
+        "<b>Отправьте одним сообщением по образцу:</b>\n"
         f"<code>Сумма: {default_sum}\n"
         f"Банк: {bank_ex}\n"
-        f"Реквизиты: {req_ex}</code>"
+        f"Реквизиты: {req_ex}</code>\n\n"
+        "<i>Можно также указать в свободной форме — бот аккуратно разберёт сумму, банк и реквизиты.</i>\n"
+        "Для отмены нажмите кнопку <b>«Отмена»</b> ниже."
     )
 
 
-def _parse_card_requisites_input(raw_text: str, target_user_id: int, default_usd: float, country: str) -> dict:
+def _parse_card_requisites_input(
+    raw_text: str,
+    target_user_id: int,
+    default_usd: float,
+    country: str,
+) -> dict:
     _, converted_str, symbol, _ = convert_usd_to_local(default_usd, country)
     default_sum_text = f"{converted_str} {symbol}".strip()
     curr_info = get_country_currency_info(country)
@@ -955,30 +1132,46 @@ def _parse_card_requisites_input(raw_text: str, target_user_id: int, default_usd
     lines = [ln.strip() for ln in raw_text.strip().splitlines() if ln.strip()]
     for ln in lines:
         low = ln.lower()
-        if low.startswith("сумма"):
+        if low.startswith("сумма:") or low.startswith("сумма"):
             amount_val = re.sub(r"^сумма\s*:?\s*", "", ln, flags=re.IGNORECASE).strip()
-        elif low.startswith("банк"):
+        elif low.startswith("банк:") or low.startswith("банк"):
             bank_val = re.sub(r"^банк\s*:?\s*", "", ln, flags=re.IGNORECASE).strip()
-        elif low.startswith(("реквизиты", "карта")):
+        elif low.startswith("реквизиты:") or low.startswith("реквизиты") or low.startswith("карта:") or low.startswith("карта"):
             req_val = re.sub(r"^(?:реквизиты|карта)\s*:?\s*", "", ln, flags=re.IGNORECASE).strip()
 
     if not (amount_val and bank_val and req_val):
         if "|" in raw_text:
             parts = [p.strip() for p in raw_text.split("|")]
-            amount_val = amount_val or (parts[0] if len(parts) >= 1 else "")
-            bank_val = bank_val or (parts[1] if len(parts) >= 2 else "")
-            req_val = req_val or (" | ".join(parts[2:]) if len(parts) >= 3 else "")
+            if not amount_val and len(parts) >= 1:
+                amount_val = parts[0]
+            if not bank_val and len(parts) >= 2:
+                bank_val = parts[1]
+            if not req_val and len(parts) >= 3:
+                req_val = " | ".join(parts[2:])
+        elif not lines:
+            pass
         elif len(lines) >= 3:
-            amount_val = amount_val or lines[0]
-            bank_val = bank_val or lines[1]
-            req_val = req_val or " ".join(lines[2:])
+            if not amount_val:
+                amount_val = lines[0]
+            if not bank_val:
+                bank_val = lines[1]
+            if not req_val:
+                req_val = " ".join(lines[2:])
         elif len(lines) == 1:
-            req_val = req_val or lines[0]
+            if not req_val:
+                req_val = lines[0]
+
+    if not amount_val:
+        amount_val = default_sum_text
+    if not bank_val:
+        bank_val = curr_info.get("bank_example", "Банковский перевод")
+    if not req_val:
+        req_val = raw_text.strip()
 
     return {
-        "amount": amount_val or default_sum_text,
-        "bank": bank_val or curr_info.get("bank_example", "Банковский перевод"),
-        "requisites": req_val or raw_text.strip(),
+        "amount": amount_val,
+        "bank": bank_val,
+        "requisites": req_val,
     }
 
 
@@ -987,30 +1180,51 @@ def _build_staff_action_guide(mode: str, target_user_id: int, part_num: int | No
         return _build_card_requisite_guide(target_user_id, part_num=part_num)
     if mode == "reply":
         return (
-            f"<b>Ответ клиенту · ID <code>{target_user_id}</code></b>\n\n"
-            f"Отправьте текст сообщения следующим сообщением.\n"
-            f"Команда: <code>/send {target_user_id} текст</code>"
+            f"✍️ <b>Режим ответа клиенту (ID: <code>{target_user_id}</code>)</b>\n\n"
+            "<b>Как заполнить:</b> отправьте следующим сообщением текст ответа клиенту.\n"
+            "• Можно задать уточнения, согласовать детали или направить клиента.\n"
+            "• Для отмены нажмите кнопку <b>«Отмена»</b> ниже.\n\n"
+            "<i>Шпаргалка ручных команд:</i>\n"
+            f"• Сообщение: <code>/send {target_user_id} текст</code>\n"
+            f"• Счет: <code>/bill {target_user_id} услуга 220$</code>"
         )
     if mode == "bill":
         return (
-            f"<b>Счёт клиенту · ID <code>{target_user_id}</code></b>\n\n"
-            f"Формат: <code>&lt;услуга&gt; &lt;сумма$&gt;</code>\n"
-            f"Пример: <code>особый заказ 220$</code>"
+            f"🧾 <b>Выставление счета клиенту (ID: <code>{target_user_id}</code>)</b>\n\n"
+            "<b>Как заполнить:</b> отправьте одним сообщением <code>&lt;услуга&gt; &lt;сумма$&gt;</code>\n"
+            "• Пример: <code>особый заказ 220$</code> или <code>Избить 250$</code>\n"
+            "• Итоговая сумма рассчитывается в долларах ($).\n"
+            "• Для отмены нажмите кнопку <b>«Отмена»</b> ниже.\n\n"
+            "<i>Шпаргалка ручных команд:</i>\n"
+            f"• Счет: <code>/bill {target_user_id} особый заказ 220$</code>\n"
+            f"• Сообщение: <code>/send {target_user_id} текст</code>"
         )
     return (
-        f"<b>Ответ и счёт · ID <code>{target_user_id}</code></b>\n\n"
-        f"Формат: <code>Текст | услуга сумма$</code>\n"
-        f"Пример: <code>Готово к оплате. | особый заказ 220$</code>"
+        f"💬🧾 <b>Ответ и выставление счета (ID: <code>{target_user_id}</code>)</b>\n\n"
+        "<b>Как заполнить:</b> отправьте сообщение в формате:\n"
+        "<code>Текст сообщения клиенту | услуга сумма$</code>\n"
+        "• Пример: <code>Расчет готов, можно оплачивать. | особый заказ 220$</code>\n"
+        "• Клиент получит ваш текст и сразу следом — выставленный счет.\n"
+        "• Для отмены нажмите кнопку <b>«Отмена»</b> ниже.\n\n"
+        "<i>Шпаргалка ручных команд:</i>\n"
+        f"• Счет: <code>/bill {target_user_id} особый заказ 220$</code>\n"
+        f"• Сообщение: <code>/send {target_user_id} текст</code>"
     )
 
 
 def _build_cancel_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="✕ Отмена", callback_data="staff_cancel_mode", style="danger")]]
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="❌ Отмена",
+                callback_data="staff_cancel_mode",
+                style="danger",
+            )
+        ]]
     )
 
 
-# --- Тикеты и карточки заказов для персонала ---
+# === МЕНЮШКИ ОБРАЩЕНИЙ И ЗАКАЗОВ ДЛЯ МЕНЕДЖЕРА / АДМИНА ===
 def _register_ticket(user_id: int, kind: str, extra_data: dict | None = None) -> int:
     global TICKET_COUNTER
     TICKET_COUNTER += 1
@@ -1018,77 +1232,193 @@ def _register_ticket(user_id: int, kind: str, extra_data: dict | None = None) ->
     TICKETS[tid] = {
         "user_id": user_id,
         "kind": kind,
-        "status": "Открыто",
+        "status": "🟢 Открыто",
         "staff_msgs": {},
         "extra_data": dict(extra_data or {}),
     }
     return tid
 
 
-def _build_ticket_keyboard(ticket_id: int, user_id: int, kind: str, closed: bool = False, part_num: int | None = None) -> InlineKeyboardMarkup:
+def _build_ticket_keyboard(
+    ticket_id: int,
+    user_id: int,
+    kind: str,
+    closed: bool = False,
+    part_num: int | None = None,
+) -> InlineKeyboardMarkup:
     if closed:
         return InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="Закрыто", callback_data=f"tkt_noop_{ticket_id}")]]
+            inline_keyboard=[[
+                InlineKeyboardButton(
+                    text="🔒 Обращение закрыто",
+                    callback_data=f"tkt_noop_{ticket_id}",
+                )
+            ]]
         )
     if kind == "card_invoice":
-        req_text = f"▪ Реквизиты #{part_num}" if part_num is not None else "▪ Выдать реквизиты"
+        req_btn_text = (
+            f"💳 Указать {part_num}-е реквизиты"
+            if part_num is not None
+            else "💳 Выставить счёт / реквизиты"
+        )
         req_cb = f"card_req_{user_id}_{part_num}" if part_num is not None else f"card_req_{user_id}"
         return InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text=req_text, callback_data=req_cb, style="primary")],
                 [
-                    InlineKeyboardButton(text="↩ Ответить", callback_data=f"tkt_reply_{ticket_id}", style="primary"),
-                    InlineKeyboardButton(text="✕ Закрыть", callback_data=f"tkt_close_{ticket_id}", style="danger"),
+                    InlineKeyboardButton(
+                        text=req_btn_text,
+                        callback_data=req_cb,
+                        style="primary",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="💬 Написать клиенту",
+                        callback_data=f"tkt_reply_{ticket_id}",
+                        style="primary",
+                    ),
+                    InlineKeyboardButton(
+                        text="🔒 Закрыть обращение",
+                        callback_data=f"tkt_close_{ticket_id}",
+                        style="danger",
+                    ),
                 ],
             ]
         )
     if kind == "payment_help":
         return InlineKeyboardMarkup(
-            inline_keyboard=[[
-                InlineKeyboardButton(text="↩ Ответить", callback_data=f"tkt_reply_{ticket_id}", style="primary"),
-                InlineKeyboardButton(text="✕ Закрыть", callback_data=f"tkt_close_{ticket_id}", style="danger"),
-            ]]
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="💬 Написать клиенту",
+                        callback_data=f"tkt_reply_{ticket_id}",
+                        style="primary",
+                    ),
+                    InlineKeyboardButton(
+                        text="🔒 Закрыть обращение",
+                        callback_data=f"tkt_close_{ticket_id}",
+                        style="danger",
+                    ),
+                ]
+            ]
         )
     if kind == "support":
         return InlineKeyboardMarkup(
             inline_keyboard=[
                 [
-                    InlineKeyboardButton(text="↩ Ответить", callback_data=f"tkt_reply_{ticket_id}", style="primary"),
-                    InlineKeyboardButton(text="▪ Счёт", callback_data=f"tkt_bill_{ticket_id}", style="primary"),
+                    InlineKeyboardButton(
+                        text="💬 Ответить клиенту",
+                        callback_data=f"tkt_reply_{ticket_id}",
+                        style="primary",
+                    ),
+                    InlineKeyboardButton(
+                        text="🧾 Выставить счёт",
+                        callback_data=f"tkt_bill_{ticket_id}",
+                        style="primary",
+                    ),
                 ],
-                [InlineKeyboardButton(text="✕ Закрыть", callback_data=f"tkt_close_{ticket_id}", style="danger")],
+                [
+                    InlineKeyboardButton(
+                        text="🔒 Закрыть обращение",
+                        callback_data=f"tkt_close_{ticket_id}",
+                        style="danger",
+                    )
+                ],
             ]
         )
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="↩ Ответить", callback_data=f"tkt_reply_{ticket_id}", style="primary"),
-                InlineKeyboardButton(text="▪ Счёт", callback_data=f"tkt_bill_{ticket_id}", style="primary"),
+                InlineKeyboardButton(
+                    text="💬 Ответить клиенту",
+                    callback_data=f"tkt_reply_{ticket_id}",
+                    style="primary",
+                ),
+                InlineKeyboardButton(
+                    text="🧾 Выставить счёт",
+                    callback_data=f"tkt_bill_{ticket_id}",
+                    style="primary",
+                ),
             ],
-            [InlineKeyboardButton(text="▪ Ответ + счёт", callback_data=f"tkt_replybill_{ticket_id}", style="primary")],
             [
-                InlineKeyboardButton(text="▸ В работе", callback_data=f"tkt_work_{ticket_id}", style="primary"),
-                InlineKeyboardButton(text="✓ Выполнен", callback_data=f"tkt_done_{ticket_id}", style="primary"),
+                InlineKeyboardButton(
+                    text="💬🧾 Ответить и выставить счёт",
+                    callback_data=f"tkt_replybill_{ticket_id}",
+                    style="primary",
+                )
             ],
-            [InlineKeyboardButton(text="✕ Закрыть", callback_data=f"tkt_close_{ticket_id}", style="danger")],
+            [
+                InlineKeyboardButton(
+                    text="⚙️ В работе",
+                    callback_data=f"tkt_work_{ticket_id}",
+                    style="primary",
+                ),
+                InlineKeyboardButton(
+                    text="✅ Выполнен",
+                    callback_data=f"tkt_done_{ticket_id}",
+                    style="primary",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔒 Закрыть обращение",
+                    callback_data=f"tkt_close_{ticket_id}",
+                    style="danger",
+                )
+            ],
         ]
     )
 
 
-def _build_paid_order_keyboard(user_id: int, order_index: int | None = None, in_work: bool = False, is_done: bool = False) -> InlineKeyboardMarkup:
+def _build_paid_order_keyboard(
+    user_id: int,
+    order_index: int | None = None,
+    in_work: bool = False,
+    is_done: bool = False,
+) -> InlineKeyboardMarkup:
     idx_suffix = f"_{order_index}" if order_index is not None else ""
+    work_text = "⚙️ В работе ✓" if in_work else "⚙️ В работе"
+    done_text = "✅ Выполнен ✓" if is_done else "✅ Выполнен"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="↩ Ответить", callback_data=f"order_msg_{user_id}", style="primary"),
-                InlineKeyboardButton(text="▪ Счёт", callback_data=f"order_bill_{user_id}", style="primary"),
+                InlineKeyboardButton(
+                    text="💬 Ответить клиенту",
+                    callback_data=f"order_msg_{user_id}",
+                    style="primary",
+                ),
+                InlineKeyboardButton(
+                    text="🧾 Выставить счёт",
+                    callback_data=f"order_bill_{user_id}",
+                    style="primary",
+                ),
             ],
-            [InlineKeyboardButton(text="▪ Ответ + счёт", callback_data=f"order_replybill_{user_id}", style="primary")],
             [
-                InlineKeyboardButton(text="▸ В работе ✓" if in_work else "▸ В работе", callback_data=f"order_work_{user_id}{idx_suffix}", style="primary"),
-                InlineKeyboardButton(text="✓ Выполнен ✓" if is_done else "✓ Выполнен", callback_data=f"order_done_{user_id}{idx_suffix}", style="primary"),
+                InlineKeyboardButton(
+                    text="💬🧾 Ответить и выставить счёт",
+                    callback_data=f"order_replybill_{user_id}",
+                    style="primary",
+                )
             ],
-            [InlineKeyboardButton(text="✕ Закрыть", callback_data=f"order_close_{user_id}", style="danger")],
+            [
+                InlineKeyboardButton(
+                    text=work_text,
+                    callback_data=f"order_work_{user_id}{idx_suffix}",
+                    style="primary",
+                ),
+                InlineKeyboardButton(
+                    text=done_text,
+                    callback_data=f"order_done_{user_id}{idx_suffix}",
+                    style="primary",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔒 Закрыть обращение",
+                    callback_data=f"order_close_{user_id}",
+                    style="danger",
+                )
+            ],
         ]
     )
 
@@ -1108,43 +1438,78 @@ async def _send_staff_ticket_menu(
         return
     tid = _register_ticket(user_id, kind, extra_data=extra_data)
     summary = _format_user_summary_block(user_id, extra_data)
-    full_text = f"{header_title} · <b>#{tid}</b>\n\n{body_text}\n\n{summary}"
+    full_text = (
+        f"{header_title}\n"
+        f"🗂 Обращение #{tid} | Статус: <b>🟢 Открыто</b>\n\n"
+        f"{body_text}\n\n"
+        f"{summary}"
+    )
     kb = _build_ticket_keyboard(tid, user_id=user_id, kind=kind, closed=False, part_num=part_num)
 
     for staff_id in get_staff_recipients():
         try:
             if photo_id:
-                sent = await bot.send_photo(chat_id=staff_id, photo=photo_id, caption=full_text, reply_markup=kb, parse_mode="HTML")
+                sent = await bot.send_photo(
+                    chat_id=staff_id,
+                    photo=photo_id,
+                    caption=full_text,
+                    reply_markup=kb,
+                    parse_mode="HTML",
+                )
             elif document_id:
-                sent = await bot.send_document(chat_id=staff_id, document=document_id, caption=full_text, reply_markup=kb, parse_mode="HTML")
+                sent = await bot.send_document(
+                    chat_id=staff_id,
+                    document=document_id,
+                    caption=full_text,
+                    reply_markup=kb,
+                    parse_mode="HTML",
+                )
             else:
-                sent = await bot.send_message(chat_id=staff_id, text=full_text, reply_markup=kb, parse_mode="HTML")
+                sent = await bot.send_message(
+                    chat_id=staff_id,
+                    text=full_text,
+                    reply_markup=kb,
+                    parse_mode="HTML",
+                )
             TICKETS[tid]["staff_msgs"][staff_id] = sent.message_id
         except Exception as e:
-            logger.error(f"Ошибка карточки #{tid} для {staff_id}: {e}")
+            logger.error(f"Ошибка отправки карточки обращения #{tid} сотруднику {staff_id}: {e}")
 
 
-# --- PostgreSQL ---
+# === POSTGRESQL СЛОЙ ===
 async def init_db():
     global DB_POOL, DB_WRITE_QUEUE
     init_banners_map()
     if not DATABASE_URL:
-        logger.warning("DATABASE_URL не задан — используется память.")
+        logger.warning(
+            "⚠️ DATABASE_URL не задан — бот работает только в оперативной памяти."
+        )
         return
 
     dsn = DATABASE_URL.replace("postgres://", "postgresql://", 1)
-    DB_POOL = await asyncpg.create_pool(dsn=dsn, min_size=2, max_size=12, timeout=5.0, command_timeout=10.0)
+    DB_POOL = await asyncpg.create_pool(
+        dsn=dsn,
+        min_size=2,
+        max_size=12,
+        timeout=5.0,
+        command_timeout=10.0,
+    )
 
     async with DB_POOL.acquire() as conn:
         await conn.execute("""
-            CREATE TABLE IF NOT EXISTS banned_users (user_id BIGINT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS banned_users (
+                user_id BIGINT PRIMARY KEY
+            );
             CREATE TABLE IF NOT EXISTS known_users (
                 user_id BIGINT PRIMARY KEY,
                 username TEXT NULL,
                 last_seen TIMESTAMP NULL,
                 last_broadcast TIMESTAMP NULL
             );
-            CREATE TABLE IF NOT EXISTS user_last_country (user_id BIGINT PRIMARY KEY, country TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS user_last_country (
+                user_id BIGINT PRIMARY KEY,
+                country TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS user_orders (
                 id SERIAL PRIMARY KEY,
                 user_id BIGINT NOT NULL,
@@ -1172,8 +1537,15 @@ async def init_db():
                 remind_at TIMESTAMP NOT NULL
             );
         """)
-        await conn.execute("ALTER TABLE known_users ADD COLUMN IF NOT EXISTS last_broadcast TIMESTAMP NULL")
-        await conn.execute("ALTER TABLE known_users ADD COLUMN IF NOT EXISTS username TEXT NULL")
+
+        await conn.execute("""
+            ALTER TABLE known_users
+            ADD COLUMN IF NOT EXISTS last_broadcast TIMESTAMP NULL
+        """)
+        await conn.execute("""
+            ALTER TABLE known_users
+            ADD COLUMN IF NOT EXISTS username TEXT NULL
+        """)
 
         BANNED_USERS.clear()
         for row in await conn.fetch("SELECT user_id FROM banned_users"):
@@ -1181,7 +1553,9 @@ async def init_db():
 
         KNOWN_USERS.clear()
         USER_LAST_BROADCAST.clear()
-        for row in await conn.fetch("SELECT user_id, username, last_seen, last_broadcast FROM known_users"):
+        for row in await conn.fetch(
+            "SELECT user_id, username, last_seen, last_broadcast FROM known_users"
+        ):
             uid = int(row["user_id"])
             uname = row["username"]
             KNOWN_USERS[uid] = row["last_seen"]
@@ -1201,20 +1575,29 @@ async def init_db():
                 USER_LAST_BROADCAST[uid] = row["last_broadcast"]
 
         USER_LAST_COUNTRY.clear()
-        for row in await conn.fetch("SELECT user_id, country FROM user_last_country"):
+        for row in await conn.fetch(
+            "SELECT user_id, country FROM user_last_country"
+        ):
             USER_LAST_COUNTRY[int(row["user_id"])] = row["country"]
 
         USER_ORDERS.clear()
-        for row in await conn.fetch("SELECT user_id, service_name, total_price, status FROM user_orders ORDER BY id ASC"):
-            USER_ORDERS.setdefault(int(row["user_id"]), []).append({
+        for row in await conn.fetch(
+            "SELECT user_id, service_name, total_price, status FROM user_orders ORDER BY id ASC"
+        ):
+            uid = int(row["user_id"])
+            USER_ORDERS.setdefault(uid, []).append({
                 "service_name": row["service_name"],
                 "total_price": row["total_price"],
                 "status": row["status"],
             })
 
         USER_BILLS.clear()
-        for row in await conn.fetch("SELECT user_id, service_name, total_price, country, curr_code, curr_symbol, bill_msg_id FROM user_bills"):
-            USER_BILLS[int(row["user_id"])] = {
+        for row in await conn.fetch("""
+            SELECT user_id, service_name, total_price, country, curr_code, curr_symbol, bill_msg_id
+            FROM user_bills
+        """):
+            uid = int(row["user_id"])
+            USER_BILLS[uid] = {
                 "service_name": row["service_name"],
                 "total_price": row["total_price"],
                 "country": row["country"],
@@ -1224,20 +1607,26 @@ async def init_db():
             }
 
         USER_LOCKED_AMOUNTS.clear()
-        for row in await conn.fetch("SELECT user_id, service_name, total_price, country FROM user_locked_amounts"):
-            USER_LOCKED_AMOUNTS[int(row["user_id"])] = {
+        for row in await conn.fetch("""
+            SELECT user_id, service_name, total_price, country
+            FROM user_locked_amounts
+        """):
+            uid = int(row["user_id"])
+            USER_LOCKED_AMOUNTS[uid] = {
                 "service_name": row["service_name"],
                 "total_price": row["total_price"],
                 "country": row["country"],
             }
 
         ABANDONED_DEADLINES.clear()
-        for row in await conn.fetch("SELECT user_id, remind_at FROM abandoned_checkouts"):
+        for row in await conn.fetch(
+            "SELECT user_id, remind_at FROM abandoned_checkouts"
+        ):
             ABANDONED_DEADLINES[int(row["user_id"])] = row["remind_at"]
 
     DB_WRITE_QUEUE = asyncio.Queue(maxsize=4096)
     asyncio.create_task(db_writer_worker())
-    logger.info("PostgreSQL подключен.")
+    logger.info("✅ PostgreSQL подключен и синхронизирован.")
 
 
 async def _exec_db_action(action: tuple):
@@ -1247,11 +1636,19 @@ async def _exec_db_action(action: tuple):
     try:
         async with DB_POOL.acquire() as conn:
             if kind == "ban_add":
-                await conn.execute("INSERT INTO banned_users (user_id) VALUES ($1) ON CONFLICT DO NOTHING", action[1])
+                _, user_id = action
+                await conn.execute(
+                    "INSERT INTO banned_users (user_id) VALUES ($1) ON CONFLICT DO NOTHING",
+                    user_id,
+                )
             elif kind == "ban_remove":
-                await conn.execute("DELETE FROM banned_users WHERE user_id = $1", action[1])
+                _, user_id = action
+                await conn.execute(
+                    "DELETE FROM banned_users WHERE user_id = $1",
+                    user_id,
+                )
             elif kind == "known_user":
-                uname = action[3] if len(action) > 3 else None
+                _, user_id, last_seen, username = action[0], action[1], action[2], (action[3] if len(action) > 3 else None)
                 await conn.execute(
                     """
                     INSERT INTO known_users (user_id, username, last_seen) VALUES ($1, $2, $3)
@@ -1259,40 +1656,65 @@ async def _exec_db_action(action: tuple):
                         last_seen = EXCLUDED.last_seen,
                         username = COALESCE(EXCLUDED.username, known_users.username)
                     """,
-                    action[1], uname, action[2],
+                    user_id,
+                    username,
+                    last_seen,
                 )
             elif kind == "last_broadcast":
+                _, user_id, last_broadcast = action
                 await conn.execute(
                     """
                     INSERT INTO known_users (user_id, last_seen, last_broadcast) VALUES ($1, $2, $2)
                     ON CONFLICT (user_id) DO UPDATE SET last_broadcast = EXCLUDED.last_broadcast
                     """,
-                    action[1], action[2],
+                    user_id,
+                    last_broadcast,
                 )
             elif kind == "last_country":
+                _, user_id, country = action
                 await conn.execute(
                     """
                     INSERT INTO user_last_country (user_id, country) VALUES ($1, $2)
                     ON CONFLICT (user_id) DO UPDATE SET country = EXCLUDED.country
                     """,
-                    action[1], action[2],
+                    user_id,
+                    country,
                 )
             elif kind == "order_add":
-                _, uid, s_name, price, status = action
+                _, user_id, service_name, total_price, status = action
                 await conn.execute(
                     "INSERT INTO user_orders (user_id, service_name, total_price, status) VALUES ($1, $2, $3, $4)",
-                    uid, s_name, int(round(float(price or 0))), status,
+                    user_id,
+                    service_name,
+                    int(round(float(total_price or 0))),
+                    status,
                 )
             elif kind == "order_set_last_status":
-                row = await conn.fetchrow("SELECT id FROM user_orders WHERE user_id = $1 ORDER BY id DESC LIMIT 1", action[1])
+                _, user_id, status = action
+                row = await conn.fetchrow(
+                    "SELECT id FROM user_orders WHERE user_id = $1 ORDER BY id DESC LIMIT 1",
+                    user_id,
+                )
                 if row:
-                    await conn.execute("UPDATE user_orders SET status = $1 WHERE id = $2", action[2], row["id"])
+                    await conn.execute(
+                        "UPDATE user_orders SET status = $1 WHERE id = $2",
+                        status,
+                        row["id"],
+                    )
             elif kind == "order_set_index_status":
-                rows = await conn.fetch("SELECT id FROM user_orders WHERE user_id = $1 ORDER BY id ASC", action[1])
-                if 0 <= action[2] < len(rows):
-                    await conn.execute("UPDATE user_orders SET status = $1 WHERE id = $2", action[3], rows[action[2]]["id"])
+                _, user_id, order_idx, status = action
+                rows = await conn.fetch(
+                    "SELECT id FROM user_orders WHERE user_id = $1 ORDER BY id ASC",
+                    user_id,
+                )
+                if 0 <= order_idx < len(rows):
+                    await conn.execute(
+                        "UPDATE user_orders SET status = $1 WHERE id = $2",
+                        status,
+                        rows[order_idx]["id"],
+                    )
             elif kind == "bill_set":
-                _, uid, b = action
+                _, user_id, bill_data = action
                 await conn.execute(
                     """
                     INSERT INTO user_bills (user_id, service_name, total_price, country, curr_code, curr_symbol, bill_msg_id)
@@ -1305,18 +1727,22 @@ async def _exec_db_action(action: tuple):
                         curr_symbol = EXCLUDED.curr_symbol,
                         bill_msg_id = EXCLUDED.bill_msg_id
                     """,
-                    uid,
-                    b.get("service_name", "Услуга"),
-                    int(round(float(b.get("total_price", 0) or 0))),
-                    b.get("country", "Россия"),
-                    b.get("curr_code", "USD"),
-                    b.get("curr_symbol", "$"),
-                    b.get("bill_msg_id"),
+                    user_id,
+                    bill_data.get("service_name", "Услуга"),
+                    int(round(float(bill_data.get("total_price", 0) or 0))),
+                    bill_data.get("country", "Россия"),
+                    bill_data.get("curr_code", "USD"),
+                    bill_data.get("curr_symbol", "$"),
+                    bill_data.get("bill_msg_id"),
                 )
             elif kind == "bill_delete":
-                await conn.execute("DELETE FROM user_bills WHERE user_id = $1", action[1])
+                _, user_id = action
+                await conn.execute(
+                    "DELETE FROM user_bills WHERE user_id = $1",
+                    user_id,
+                )
             elif kind == "locked_amount_set":
-                _, uid, l_data = action
+                _, user_id, locked_data = action
                 await conn.execute(
                     """
                     INSERT INTO user_locked_amounts (user_id, service_name, total_price, country)
@@ -1326,25 +1752,35 @@ async def _exec_db_action(action: tuple):
                         total_price = EXCLUDED.total_price,
                         country = EXCLUDED.country
                     """,
-                    uid,
-                    l_data.get("service_name", "Услуга"),
-                    int(round(float(l_data.get("total_price", 0) or 0))),
-                    l_data.get("country", "Россия"),
+                    user_id,
+                    locked_data.get("service_name", "Услуга"),
+                    int(round(float(locked_data.get("total_price", 0) or 0))),
+                    locked_data.get("country", "Россия"),
                 )
             elif kind == "locked_amount_delete":
-                await conn.execute("DELETE FROM user_locked_amounts WHERE user_id = $1", action[1])
+                _, user_id = action
+                await conn.execute(
+                    "DELETE FROM user_locked_amounts WHERE user_id = $1",
+                    user_id,
+                )
             elif kind == "abandoned_set":
+                _, user_id, remind_at = action
                 await conn.execute(
                     """
                     INSERT INTO abandoned_checkouts (user_id, remind_at) VALUES ($1, $2)
                     ON CONFLICT (user_id) DO UPDATE SET remind_at = EXCLUDED.remind_at
                     """,
-                    action[1], action[2],
+                    user_id,
+                    remind_at,
                 )
             elif kind == "abandoned_delete":
-                await conn.execute("DELETE FROM abandoned_checkouts WHERE user_id = $1", action[1])
+                _, user_id = action
+                await conn.execute(
+                    "DELETE FROM abandoned_checkouts WHERE user_id = $1",
+                    user_id,
+                )
     except Exception as e:
-        logger.error(f"Ошибка записи в БД ({kind}): {e}")
+        logger.error(f"Ошибка записи в PostgreSQL ({kind}): {e}")
 
 
 async def db_writer_worker():
@@ -1368,7 +1804,31 @@ def queue_db(action: tuple):
         asyncio.create_task(_exec_db_action(action))
 
 
-# --- Middleware ---
+def _touch_user_activity(user_id: int, username: str | None = None):
+    if user_id in BANNED_USERS:
+        return
+    now_dt = datetime.datetime.now()
+    KNOWN_USERS[user_id] = now_dt
+    queue_db(("known_user", user_id, now_dt, username))
+
+    prof = USER_PROFILES.setdefault(
+        user_id,
+        {
+            "username": username,
+            "first_seen": now_dt,
+            "last_seen": now_dt,
+            "last_service": None,
+            "max_step": STEP_LABELS.get("catalog"),
+        },
+    )
+    if username:
+        prof["username"] = username
+    if not prof.get("first_seen"):
+        prof["first_seen"] = now_dt
+    prof["last_seen"] = now_dt
+
+
+# === MIDDLEWARE ДЛЯ ПРОВЕРКИ БАНА И ЗАЩИТЫ ОТ ДУБЛЕЙ ===
 @router.message.middleware()
 async def ban_middleware(handler, event, data):
     if event.from_user and event.from_user.id in BANNED_USERS:
@@ -1390,16 +1850,39 @@ async def ban_callback_middleware(handler, event: CallbackQuery, data):
         _INFLIGHT_CALLBACKS.discard(lock_key)
 
 
-# --- Клавиатуры и контекст оплаты ---
-def build_payment_keyboard(back_callback: str = "order_back_step") -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="▸ Карта", callback_data="pay_card", style="danger")],
-            [InlineKeyboardButton(text="★ Telegram Stars", callback_data="pay_stars", style="primary")],
-            [InlineKeyboardButton(text="💠 CryptoBot", callback_data="pay_cryptobot", style="primary")],
-            [InlineKeyboardButton(text="← Назад", callback_data=back_callback, style="danger")],
-        ]
-    )
+# === КЛАВИАТУРА ВЫБОРА СПОСОБА ОПЛАТЫ ===
+def build_payment_keyboard(
+    back_callback: str = "order_back_step",
+) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton(
+                text="💳 Оплата картой",
+                callback_data="pay_card",
+                style="danger",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="⭐ Оплата звёздами",
+                callback_data="pay_stars",
+                style="primary",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="🤖 CryptoBot",
+                callback_data="pay_cryptobot",
+                style="primary",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="⬅️ Назад", callback_data=back_callback, style="danger"
+            )
+        ],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def get_payment_context(user_id: int, state: FSMContext):
@@ -1420,10 +1903,12 @@ async def get_payment_context(user_id: int, state: FSMContext):
     if data.get("total_price") is not None and float(data.get("total_price") or 0) > 0:
         total_price = data.get("total_price")
     elif data.get("service_price") is not None and float(data.get("service_price") or 0) > 0:
-        total_price = float(data.get("service_price") or 0) + float(data.get("urgency_price") or 0)
-    elif bill and _normalize_price_value(bill.get("total_price")) and float(bill.get("total_price")) > 0:
+        base_p = float(data.get("service_price") or 0)
+        urg_p = float(data.get("urgency_price") or 0)
+        total_price = base_p + urg_p
+    elif bill and _normalize_price_value(bill.get("total_price")) is not None and float(bill.get("total_price")) > 0:
         total_price = bill.get("total_price")
-    elif locked and _normalize_price_value(locked.get("total_price")) and float(locked.get("total_price")) > 0:
+    elif locked and _normalize_price_value(locked.get("total_price")) is not None and float(locked.get("total_price")) > 0:
         total_price = locked.get("total_price")
     else:
         total_price = 100
@@ -1436,61 +1921,134 @@ async def get_payment_context(user_id: int, state: FSMContext):
         or prof.get("last_service")
         or "Услуга"
     )
-    enriched = {**prob_data, **dict(data)}
-    enriched.update({
-        "country": country,
-        "curr_code": "USD",
-        "curr_symbol": "$",
-        "service_name": service_name,
-        "total_price": total_price,
-    })
-    return enriched, country, "USD", "$", total_price, service_name
+    enriched_data = {**prob_data, **dict(data)}
+    enriched_data["country"] = country
+    enriched_data["curr_code"] = "USD"
+    enriched_data["curr_symbol"] = "$"
+    enriched_data["service_name"] = service_name
+    enriched_data["total_price"] = total_price
+    return enriched_data, country, "USD", "$", total_price, service_name
 
 
-def _build_order_details_text(data: dict, country: str, service_desc: str, total_price) -> str:
-    price_val = f"{_format_num(total_price)}$" if total_price and float(total_price) > 0 else "Расчёт менеджера"
+def _build_order_details_text(
+    data: dict, country: str, service_desc: str, total_price
+) -> str:
+    price_val = (
+        f"{_format_num(total_price)}$"
+        if total_price and float(total_price) > 0
+        else "Расчет менеджера"
+    )
     details = f"\n• Услуга: {service_desc}\n• Сумма: {price_val}"
-    for key, label in (
-        ("urgency", "Срочность"),
-        ("target_location", "Локация"),
-        ("target_data", "Цель"),
-        ("debt_info", "Долг"),
-        ("debt_wallet", "Кошелёк"),
-        ("special_task", "Задача"),
-    ):
-        if data.get(key):
-            details += f"\n• {label}: {data[key]}"
     if country:
         details += f"\n• Страна: {country}"
+    if data.get("urgency"):
+        details += f"\n• Срочность: {data.get('urgency')}"
+    if data.get("target_location"):
+        details += f"\n• Локация цели: {data.get('target_location')}"
+    if data.get("target_data"):
+        details += f"\n• Данные цели: {data.get('target_data')}"
+    if data.get("debt_info"):
+        details += f"\n• Информация о долге: {data.get('debt_info')}"
+    if data.get("debt_wallet"):
+        details += f"\n• Кошелек для возврата (USDT/TON): {data.get('debt_wallet')}"
+    if data.get("special_task"):
+        details += f"\n• Задача (Особый заказ): {data.get('special_task')}"
     return details
 
 
+# === КЛАВИАТУРА КАТАЛОГА УСЛУГ ===
 def build_catalog_keyboard() -> InlineKeyboardMarkup:
-    items = [
-        ("Извинение на коленях · 50$", "srv_Извинение_на_коленях_50", "primary"),
-        ("Избить · 100$", "srv_Избить_100", "danger"),
-        ("Выбить долг · 200$", "srv_Выбить_долг_200", "primary"),
-        ("Сломать пальцы · 300$", "srv_Сломать_пальцы_300", "danger"),
-        ("Сломать конечности · 500$", "srv_Сломать_конечности_500", "primary"),
-        ("Отрубить конечности · 800$", "srv_Отрубить_конечности_800", "danger"),
-        ("Убийство · 1500$", "srv_Убийство_1500", "primary"),
-        ("Особый заказ · расчёт", "srv_Особый_заказ_0", "danger"),
-    ]
-    rows = [[InlineKeyboardButton(text=t, callback_data=cb, style=st)] for t, cb, st in items]
-    rows.append([InlineKeyboardButton(text="← Меню", callback_data="back_home", style="primary")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🧎 Извинение на коленях — 50$",
+                    callback_data="srv_Извинение_на_коленях_50",
+                    style="primary",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🥊 Избить — 100$",
+                    callback_data="srv_Избить_100",
+                    style="danger",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="💸 Выбить долг — 200$",
+                    callback_data="srv_Выбить_долг_200",
+                    style="primary",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🦴 Сломать пальцы — 300$",
+                    callback_data="srv_Сломать_пальцы_300",
+                    style="danger",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🦾 Сломать конечности — 500$",
+                    callback_data="srv_Сломать_конечности_500",
+                    style="primary",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🪓 Отрубить конечности — 800$",
+                    callback_data="srv_Отрубить_конечности_800",
+                    style="danger",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⚡️ Убийство — 1500$",
+                    callback_data="srv_Убийство_1500",
+                    style="primary",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🎯 Особый заказ — Рассчитать сумму",
+                    callback_data="srv_Особый_заказ_0",
+                    style="danger",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Назад", callback_data="back_home", style="primary"
+                )
+            ],
+        ]
+    )
 
 
+# === РАСЧЕТ РЕПУТАЦИИ ===
 def get_reputation_stats():
     current_date = datetime.date.today()
     base_date = datetime.date(2026, 12, 1)
     days_passed = max(0, (current_date - base_date).days)
     completed = 5146 + days_passed * 312
     rng = random.Random(current_date.toordinal())
-    return completed, rng.randint(101, 199), rng.randint(233, 312)
+    in_progress = rng.randint(101, 199)
+    new_requests = rng.randint(233, 312)
+    return completed, in_progress, new_requests
 
 
-# --- Рендер экрана ---
+# === ВСПОМОГАТЕЛЬНАЯ ФУНКЦИЯ ПОИСКА БАННЕРА ===
+def get_banner_path(banner_name: str):
+    base_name = os.path.splitext(banner_name)[0].lower()
+    if not BANNER_FILES_MAP and os.path.exists("banners"):
+        init_banners_map()
+    path = BANNER_FILES_MAP.get(base_name)
+    if path and os.path.exists(path):
+        return path
+    return None
+
+
+# === УНИВЕРСАЛЬНАЯ ФУНКЦИЯ ЦЕЛЬНОГО ОБНОВЛЕНИЯ БАННЕРОВ ===
 async def render_step(
     event: Message | CallbackQuery,
     state: FSMContext,
@@ -1502,12 +2060,16 @@ async def render_step(
         await _fast_answer_cb(event)
 
     bot = event.bot
-    chat_id = event.chat.id if isinstance(event, Message) else event.message.chat.id
+    chat_id = (
+        event.chat.id if isinstance(event, Message) else event.message.chat.id
+    )
+
     data = await state.get_data()
     bot_msg_id = data.get("bot_msg_id")
 
     photo_source = None
     banner_path = get_banner_path(banner_name)
+
     if banner_name in BANNER_CACHE:
         photo_source = BANNER_CACHE[banner_name]
     elif banner_path:
@@ -1519,7 +2081,9 @@ async def render_step(
             try:
                 if msg.photo:
                     sent_msg = await msg.edit_media(
-                        media=InputMediaPhoto(media=photo_source, caption=text, parse_mode="HTML"),
+                        media=InputMediaPhoto(
+                            media=photo_source, caption=text, parse_mode="HTML"
+                        ),
                         reply_markup=reply_markup,
                     )
                 else:
@@ -1528,9 +2092,18 @@ async def render_step(
                     except Exception:
                         pass
                     sent_msg = await bot.send_photo(
-                        chat_id=chat_id, photo=photo_source, caption=text, reply_markup=reply_markup, parse_mode="HTML"
+                        chat_id=chat_id,
+                        photo=photo_source,
+                        caption=text,
+                        reply_markup=reply_markup,
+                        parse_mode="HTML",
                     )
-                if banner_name not in BANNER_CACHE and getattr(sent_msg, "photo", None):
+
+                if (
+                    banner_name not in BANNER_CACHE
+                    and hasattr(sent_msg, "photo")
+                    and sent_msg.photo
+                ):
                     BANNER_CACHE[banner_name] = sent_msg.photo[-1].file_id
             except Exception:
                 try:
@@ -1538,7 +2111,11 @@ async def render_step(
                 except Exception:
                     pass
                 new_msg = await bot.send_photo(
-                    chat_id=chat_id, photo=photo_source, caption=text, reply_markup=reply_markup, parse_mode="HTML"
+                    chat_id=chat_id,
+                    photo=photo_source,
+                    caption=text,
+                    reply_markup=reply_markup,
+                    parse_mode="HTML",
                 )
                 if banner_name not in BANNER_CACHE and new_msg.photo:
                     BANNER_CACHE[banner_name] = new_msg.photo[-1].file_id
@@ -1548,8 +2125,16 @@ async def render_step(
             try:
                 await msg.edit_text(text, reply_markup=reply_markup, parse_mode="HTML")
             except Exception:
-                new_msg = await bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup, parse_mode="HTML")
-                await state.update_data(bot_msg_id=new_msg.message_id)
+                try:
+                    new_msg = await bot.send_message(
+                        chat_id=chat_id,
+                        text=text,
+                        reply_markup=reply_markup,
+                        parse_mode="HTML",
+                    )
+                    await state.update_data(bot_msg_id=new_msg.message_id)
+                except Exception:
+                    pass
                 return
         await state.update_data(bot_msg_id=msg.message_id)
     else:
@@ -1564,23 +2149,46 @@ async def render_step(
                     sent_msg = await bot.edit_message_media(
                         chat_id=chat_id,
                         message_id=bot_msg_id,
-                        media=InputMediaPhoto(media=photo_source, caption=text, parse_mode="HTML"),
+                        media=InputMediaPhoto(
+                            media=photo_source, caption=text, parse_mode="HTML"
+                        ),
                         reply_markup=reply_markup,
                     )
-                    if banner_name not in BANNER_CACHE and getattr(sent_msg, "photo", None):
+                    if (
+                        banner_name not in BANNER_CACHE
+                        and hasattr(sent_msg, "photo")
+                        and sent_msg.photo
+                    ):
                         BANNER_CACHE[banner_name] = sent_msg.photo[-1].file_id
                 else:
-                    await bot.edit_message_text(chat_id=chat_id, message_id=bot_msg_id, text=text, reply_markup=reply_markup, parse_mode="HTML")
+                    await bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=bot_msg_id,
+                        text=text,
+                        reply_markup=reply_markup,
+                        parse_mode="HTML",
+                    )
                 return
             except Exception:
                 pass
 
         if photo_source:
-            new_msg = await bot.send_photo(chat_id=chat_id, photo=photo_source, caption=text, reply_markup=reply_markup, parse_mode="HTML")
+            new_msg = await bot.send_photo(
+                chat_id=chat_id,
+                photo=photo_source,
+                caption=text,
+                reply_markup=reply_markup,
+                parse_mode="HTML",
+            )
             if banner_name not in BANNER_CACHE and new_msg.photo:
                 BANNER_CACHE[banner_name] = new_msg.photo[-1].file_id
         else:
-            new_msg = await bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup, parse_mode="HTML")
+            new_msg = await bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_markup=reply_markup,
+                parse_mode="HTML",
+            )
         await state.update_data(bot_msg_id=new_msg.message_id)
 
 
@@ -1598,210 +2206,186 @@ async def _full_reset_user_session(user_id: int, state: FSMContext, username: st
     USER_STEP_RANK[user_id] = STEP_RANKS.get("catalog", 1)
 
 
-# --- Главное меню ---
+# === ГЛАВНОЕ МЕНЮ ===
 async def show_main_menu(event: Message | CallbackQuery, state: FSMContext):
-  user_id = event.from_user.id
-  if user_id in BANNED_USERS:
-    return
-  await _save_order_draft(user_id, state)
-  await state.clear()
-  _clear_locked_amount(user_id)
-  _clear_back_after_service_flags(user_id)
-  _touch_user_activity(user_id, event.from_user.username)
-
-  keyboard = InlineKeyboardMarkup(
-      inline_keyboard=[
-          [
-              InlineKeyboardButton(
-                  text="Новый заказ",
-                  callback_data="start_order",
-                  style="danger",
-                  icon_custom_emoji_id=btn_emoji("order"),
-              )
-          ],
-          [
-              InlineKeyboardButton(
-                  text="Заказы",
-                  callback_data="my_orders",
-                  style="primary",
-                  icon_custom_emoji_id=btn_emoji("orders"),
-              ),
-              InlineKeyboardButton(
-                  text="Гарантия",
-                  callback_data="reputation",
-                  style="primary",
-                  icon_custom_emoji_id=btn_emoji("shield"),
-              ),
-          ],
-          [
-              InlineKeyboardButton(
-                  text="Поддержка",
-                  callback_data="contact_admin",
-                  style="danger",
-                  icon_custom_emoji_id=btn_emoji("support"),
-              )
-          ],
-      ]
-  )
-  text = (
-      f"{icon('brand', '◆')} <b>ARENA SHOP · SPORT</b>\n"
-      f"<i>Конфиденциально · Быстро · 24/7</i>\n\n"
-      f"Выберите раздел ниже:"
-  )
-  await render_step(event, state, "main.jpg", text, keyboard)
-
-
-# --- Навигация по шагам заказа ---
-async def _push_nav_step(state: FSMContext, step_name: str):
-    data = await state.get_data()
-    history = list(data.get("nav_history") or [])
-    if not history or history[-1] != step_name:
-        history.append(step_name)
-    await state.update_data(nav_history=history)
-
-
-async def _pop_nav_step(state: FSMContext, current_step_name: str | None = None) -> str | None:
-    data = await state.get_data()
-    history = list(data.get("nav_history") or [])
-    while history and history[-1] == current_step_name:
-        history.pop()
-    prev_step = history.pop() if history else None
-    await state.update_data(nav_history=history)
-    return prev_step
-
-
-async def _stage_handler(
-    event: Message | CallbackQuery,
-    state: FSMContext,
-    stage_key: str,
-    text: str,
-    reply_markup: InlineKeyboardMarkup,
-    banner_name: str = "payment.jpg",
-    service_name: str | None = None,
-):
     user_id = event.from_user.id
-    username = event.from_user.username
-    if stage_key == "method":
-        _track_user_step(user_id, "payment", username, service_name=service_name)
-        await state.set_state(OrderForm.payment)
-    else:
-        _track_user_step(user_id, "payment_method", username, service_name=service_name)
+    if user_id in BANNED_USERS:
+        return
     await _save_order_draft(user_id, state)
-    header = PAYMENT_STAGE_HEADERS.get(stage_key, PAYMENT_STAGE_HEADERS["method"])
-    full_text = f"{header}\n\n{text}" if text else header
-    await render_step(event, state, banner_name, full_text, reply_markup)
+    await state.clear()
+    _clear_locked_amount(user_id)
+    _clear_back_after_service_flags(user_id)
+    _touch_user_activity(user_id, event.from_user.username)
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⚔️ Заказать", callback_data="start_order", style="danger"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📋 Мои заказы",
+                    callback_data="my_orders",
+                    style="primary",
+                ),
+                InlineKeyboardButton(
+                    text="🛡️ Гарантия",
+                    callback_data="reputation",
+                    style="primary",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="👨‍💻 Поддержка",
+                    callback_data="contact_admin",
+                    style="danger",
+                )
+            ],
+        ]
+    )
+    text = (
+        "🏆 <b>ARENA SHOP — СПОРТ</b>\n\n"
+        "<i>Добро пожаловать в сервис. Все конфиденциально, быстро и безопасно. Работаем 24/7.</i>\n\n"
+        "<b>👇 Выберите пункт меню ниже:</b>"
+    )
+    await render_step(event, state, "main.jpg", text, keyboard)
 
 
-@router.callback_query(F.data.startswith("stage_step_"))
-async def cb_stage_step(callback: CallbackQuery, state: FSMContext):
-    await _fast_answer_cb(callback)
-    stage_key = callback.data.removeprefix("stage_step_")
-    mapping = {
-        "method": process_go_to_payment,
-        "card": process_pay_card,
-        "cryptobot": process_pay_cryptobot,
-        "stars": process_pay_stars,
-    }
-    await mapping.get(stage_key, process_go_to_payment)(callback, state)
-
-
-async def _show_catalog_step(event: Message | CallbackQuery, state: FSMContext, record_history: bool = True):
+# === ПОСЛЕДОВАТЕЛЬНЫЙ ВОЗВРАТ НА ПРЕДЫДУЩИЙ ШАГ ОФОРМЛЕНИЯ ЗАКАЗА ===
+async def _show_catalog_step(
+    event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
+):
     user_id = event.from_user.id
     _clear_locked_amount(user_id)
     _clear_user_bill(user_id)
     CARD_PAYMENTS.pop(user_id, None)
     data = await _restore_order_draft_if_needed(user_id, state)
-    _track_user_step(user_id, "catalog", event.from_user.username, service_name=data.get("service_name"))
+    _track_user_step(
+        user_id,
+        "catalog",
+        event.from_user.username,
+        service_name=data.get("service_name"),
+    )
     await state.set_state(OrderForm.service)
     if record_history:
         await _push_nav_step(state, "service")
     await _save_order_draft(user_id, state)
-    text = f"{ORDER_STEP_BADGES['service']}\n\n{icon('order', '▪')} <b>Каталог услуг</b>\nВыберите позицию:"
-    await render_step(event, state, "catalog.jpg", text, build_catalog_keyboard())
+    text = (
+        f"{ORDER_STEP_BADGES['service']}\n\n"
+        "🛒 <b>Каталог услуг</b>\n\nВыберите подходящий вариант из списка ниже:"
+    )
+    await render_step(
+        event,
+        state,
+        "catalog.jpg",
+        text,
+        build_catalog_keyboard(),
+    )
 
 
-async def _show_debt_info_step(event: Message | CallbackQuery, state: FSMContext, record_history: bool = True):
+async def _show_debt_info_step(
+    event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
+):
     data = await _restore_order_draft_if_needed(event.from_user.id, state)
     _track_user_step(event.from_user.id, "debt_info", event.from_user.username, service_name=data.get("service_name"))
     await state.set_state(OrderForm.debt_info)
     if record_history:
         await _push_nav_step(state, "debt_info")
     await _save_order_draft(event.from_user.id, state)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Назад", callback_data="order_back_step", style="primary")]])
-    prev = f"\n\n<i>Ранее:</i> <code>{data['debt_info']}</code>" if data.get("debt_info") else ""
-    text = f"{ORDER_STEP_BADGES['debt_info']}\n\n<b>Возврат долга</b>\nУкажите сумму долга и данные должника:{prev}"
-    await render_step(event, state, "catalog.jpg", text, kb)
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="⬅️ Назад", callback_data="order_back_step", style="primary"
+            )
+        ]]
+    )
+    prev_val = f"\n\n<i>Ранее введено:</i> <code>{data['debt_info']}</code>" if data.get("debt_info") else ""
+    text = (
+        f"{ORDER_STEP_BADGES['debt_info']}\n\n"
+        "💸 <b>Выбить долг</b>\n\n"
+        "Укажите информацию о долге: какая сумма долга, данные должника и т.д.:"
+        f"{prev_val}"
+    )
+    await render_step(
+        event,
+        state,
+        "catalog.jpg",
+        text,
+        keyboard,
+    )
 
 
-async def _show_debt_wallet_step(event: Message | CallbackQuery, state: FSMContext, record_history: bool = True):
+async def _show_debt_wallet_step(
+    event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
+):
     data = await _restore_order_draft_if_needed(event.from_user.id, state)
     _track_user_step(event.from_user.id, "debt_wallet", event.from_user.username, service_name=data.get("service_name"))
     await state.set_state(OrderForm.debt_wallet)
     if record_history:
         await _push_nav_step(state, "debt_wallet")
     await _save_order_draft(event.from_user.id, state)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Назад", callback_data="order_back_step", style="primary")]])
-    prev = f"\n\n<i>Ранее:</i> <code>{data['debt_wallet']}</code>" if data.get("debt_wallet") else ""
-    text = f"{ORDER_STEP_BADGES['debt_wallet']}\n\n<b>Кошелёк возврата</b>\nУкажите ваш кошелёк <b>USDT (TRC-20)</b> или <b>USDT TON</b>:{prev}"
-    await render_step(event, state, "catalog.jpg", text, kb)
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="⬅️ Назад", callback_data="order_back_step", style="primary"
+            )
+        ]]
+    )
+    prev_val = f"\n\n<i>Ранее введено:</i> <code>{data['debt_wallet']}</code>" if data.get("debt_wallet") else ""
+    text = (
+        f"{ORDER_STEP_BADGES['debt_wallet']}\n\n"
+        "💸 <b>Выбить долг</b>\n\n"
+        "Теперь укажите свой криптокошелек <b>USDT (TRC-20)</b> или"
+        " <b>USDT TON</b>, чтобы получить назад деньги с должника:"
+        f"{prev_val}"
+    )
+    await render_step(
+        event,
+        state,
+        "catalog.jpg",
+        text,
+        keyboard,
+    )
 
 
-async def _show_special_task_step(event: Message | CallbackQuery, state: FSMContext, record_history: bool = True):
+async def _show_special_task_step(
+    event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
+):
     data = await _restore_order_draft_if_needed(event.from_user.id, state)
     _track_user_step(event.from_user.id, "special_task", event.from_user.username, service_name=data.get("service_name"))
     await state.set_state(OrderForm.special_task)
     if record_history:
         await _push_nav_step(state, "special_task")
     await _save_order_draft(event.from_user.id, state)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Назад", callback_data="order_back_step", style="primary")]])
-    prev = f"\n\n<i>Ранее:</i> <code>{data['special_task']}</code>" if data.get("special_task") else ""
-    text = f"{ORDER_STEP_BADGES['special_task']}\n\n<b>Особый заказ</b>\nОпишите задачу — менеджер рассчитает стоимость:{prev}"
-    await render_step(event, state, "catalog.jpg", text, kb)
-
-
-async def show_country_selection(
-    event: Message | CallbackQuery,
-    state: FSMContext,
-    service_name: str,
-    price: int,
-    record_history: bool = True,
-):
-    _track_user_step(event.from_user.id, "country", event.from_user.username, service_name=service_name)
-    await state.set_state(OrderForm.country)
-    if record_history:
-        await _push_nav_step(state, "country")
-    await _save_order_draft(event.from_user.id, state)
-
-    countries = [
-        ("Россия", "country_Russia"),
-        ("Украина", "country_Ukraine"),
-        ("Казахстан", "country_Kazakhstan"),
-        ("Беларусь", "country_Belarus"),
-        ("Узбекистан", "country_Uzbekistan"),
-        ("Кыргызстан", "country_Kyrgyzstan"),
-        ("Армения", "country_Armenia"),
-        ("Азербайджан", "country_Azerbaijan"),
-        ("Молдова", "country_Moldova"),
-        ("Грузия", "country_Georgia"),
-    ]
-    rows = []
-    for i in range(0, len(countries), 2):
-        row = [InlineKeyboardButton(text=countries[i][0], callback_data=countries[i][1], style="primary")]
-        if i + 1 < len(countries):
-            row.append(InlineKeyboardButton(text=countries[i + 1][0], callback_data=countries[i + 1][1], style="danger"))
-        rows.append(row)
-    rows.append([InlineKeyboardButton(text="← Назад", callback_data="order_back_step", style="primary")])
-
-    price_str = f"{price}$" if price > 0 else "Расчёт"
-    text = (
-        f"{ORDER_STEP_BADGES['country']}\n\n"
-        f"Услуга: <b>{service_name}</b> ({price_str})\n"
-        f"<b>Выберите страну</b>"
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="⬅️ Назад", callback_data="order_back_step", style="primary"
+            )
+        ]]
     )
-    await render_step(event, state, "country.jpg", text, InlineKeyboardMarkup(inline_keyboard=rows))
+    prev_val = f"\n\n<i>Ранее введено:</i> <code>{data['special_task']}</code>" if data.get("special_task") else ""
+    text = (
+        f"{ORDER_STEP_BADGES['special_task']}\n\n"
+        "🎯 <b>Особый заказ</b>\n\n"
+        "Опишите вашу задачу, что нужно будет сделать (с вами свяжется менеджер"
+        " для расчета стоимости):"
+        f"{prev_val}"
+    )
+    await render_step(
+        event,
+        state,
+        "catalog.jpg",
+        text,
+        keyboard,
+    )
 
 
-async def _show_target_location_step(event: Message | CallbackQuery, state: FSMContext, record_history: bool = True):
+async def _show_target_location_step(
+    event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
+):
     data = await _restore_order_draft_if_needed(event.from_user.id, state)
     selected = data.get("country") or USER_LAST_COUNTRY.get(event.from_user.id, "Россия")
     _track_user_step(event.from_user.id, "target_location", event.from_user.username, service_name=data.get("service_name"))
@@ -1809,26 +2393,66 @@ async def _show_target_location_step(event: Message | CallbackQuery, state: FSMC
     if record_history:
         await _push_nav_step(state, "target_location")
     await _save_order_draft(event.from_user.id, state)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Назад", callback_data="order_back_step", style="primary")]])
-    prev = f"\n\n<i>Ранее:</i> <code>{data['target_location']}</code>" if data.get("target_location") else ""
-    text = f"{ORDER_STEP_BADGES['target_location']}\n\nСтрана: <b>{selected}</b>\n<b>Локация цели</b>\nУкажите город, адрес, дом или квартиру:{prev}"
-    await render_step(event, state, "location.jpg", text, kb)
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="⬅️ Назад", callback_data="order_back_step", style="primary"
+            )
+        ]]
+    )
+    prev_val = f"\n\n<i>Ранее введено:</i> <code>{data['target_location']}</code>" if data.get("target_location") else ""
+    text = (
+        f"{ORDER_STEP_BADGES['target_location']}\n\n"
+        f"📍 Страна: <b>{selected}</b>\n\n"
+        "🏢 <b>Локация цели</b>\n"
+        "Укажите город, адрес, дом или квартиру следующим сообщением:"
+        f"{prev_val}"
+    )
+    await render_step(
+        event,
+        state,
+        "location.jpg",
+        text,
+        keyboard,
+    )
 
 
-async def _show_target_data_step(event: Message | CallbackQuery, state: FSMContext, record_history: bool = True):
+async def _show_target_data_step(
+    event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
+):
     data = await _restore_order_draft_if_needed(event.from_user.id, state)
     _track_user_step(event.from_user.id, "target_data", event.from_user.username, service_name=data.get("service_name"))
     await state.set_state(OrderForm.target_data)
     if record_history:
         await _push_nav_step(state, "target_data")
     await _save_order_draft(event.from_user.id, state)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Назад", callback_data="order_back_step", style="primary")]])
-    prev = f"\n\n<i>Ранее:</i> <code>{data['target_data']}</code>" if data.get("target_data") else ""
-    text = f"{ORDER_STEP_BADGES['target_data']}\n\n<b>Данные цели</b>\nУкажите ФИО или иные данные (если нет — «неизвестно»):{prev}"
-    await render_step(event, state, "target_data.jpg", text, kb)
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="⬅️ Назад", callback_data="order_back_step", style="primary"
+            )
+        ]]
+    )
+    prev_val = f"\n\n<i>Ранее введено:</i> <code>{data['target_data']}</code>" if data.get("target_data") else ""
+    text = (
+        f"{ORDER_STEP_BADGES['target_data']}\n\n"
+        "🪪 <b>Данные цели</b>\n\n"
+        "Укажите ФИО или другую информацию о цели (если неизвестно, напишите"
+        " «неизвестно»):"
+        f"{prev_val}"
+    )
+    await render_step(
+        event,
+        state,
+        "target_data.jpg",
+        text,
+        keyboard,
+    )
 
 
-async def _show_photos_step(event: Message | CallbackQuery, state: FSMContext, record_history: bool = True):
+async def _show_photos_step(
+    event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
+):
     data = await _restore_order_draft_if_needed(event.from_user.id, state)
     photos = data.get("photos") or []
     _track_user_step(event.from_user.id, "photos", event.from_user.username, service_name=data.get("service_name"))
@@ -1836,47 +2460,110 @@ async def _show_photos_step(event: Message | CallbackQuery, state: FSMContext, r
     if record_history:
         await _push_nav_step(state, "photos")
     await _save_order_draft(event.from_user.id, state)
-
     if photos:
-        kb = InlineKeyboardMarkup(
+        keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text=f"✓ Готово ({len(photos)}/3)", callback_data="finish_photos", style="primary")],
-                [InlineKeyboardButton(text="← Назад", callback_data="order_back_step", style="danger")],
+                [
+                    InlineKeyboardButton(
+                        text=f"✅ Готово ({len(photos)}/3)",
+                        callback_data="finish_photos",
+                        style="primary",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="⬅️ Назад", callback_data="order_back_step", style="danger"
+                    )
+                ],
             ]
         )
-        text = f"{ORDER_STEP_BADGES['photos']}\n\nСохранено фото: <b>{len(photos)}/3</b>. Можно добавить ещё или продолжить."
+        text = (
+            f"{ORDER_STEP_BADGES['photos']}\n\n"
+            f"📸 Фото ({len(photos)}/3) сохранены. Можете прикрепить еще или"
+            " завершить:"
+        )
     else:
-        kb = InlineKeyboardMarkup(
+        keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="▸ Пропустить", callback_data="finish_photos", style="primary")],
-                [InlineKeyboardButton(text="← Назад", callback_data="order_back_step", style="danger")],
+                [
+                    InlineKeyboardButton(
+                        text="⏩ Пропустить",
+                        callback_data="finish_photos",
+                        style="primary",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="⬅️ Назад", callback_data="order_back_step", style="danger"
+                    )
+                ],
             ]
         )
-        text = f"{ORDER_STEP_BADGES['photos']}\n\nОтправьте фото цели (до 3 шт.) или нажмите «Пропустить»."
-    await render_step(event, state, "photos.jpg", text, kb)
+        text = (
+            f"{ORDER_STEP_BADGES['photos']}\n\n"
+            "📸 Прикрепите фото цели (до 3 шт.) или нажмите кнопку пропуска:"
+        )
+    await render_step(
+        event,
+        state,
+        "photos.jpg",
+        text,
+        keyboard,
+    )
 
 
-async def _show_urgency_step(event: Message | CallbackQuery, state: FSMContext, record_history: bool = True):
+async def _show_urgency_step(
+    event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
+):
     data = await _restore_order_draft_if_needed(event.from_user.id, state)
     _track_user_step(event.from_user.id, "urgency", event.from_user.username, service_name=data.get("service_name"))
     await state.set_state(OrderForm.urgency)
     if record_history:
         await _push_nav_step(state, "urgency")
     await _save_order_draft(event.from_user.id, state)
-
-    kb = InlineKeyboardMarkup(
+    keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="2–3 часа · +50$", callback_data="urg_fast_50", style="primary")],
-            [InlineKeyboardButton(text="Завтра · +20$", callback_data="urg_tomorrow_20", style="danger")],
-            [InlineKeyboardButton(text="2–5 дней · стандарт", callback_data="urg_standard_0", style="primary")],
-            [InlineKeyboardButton(text="← Назад", callback_data="order_back_step", style="danger")],
+            [
+                InlineKeyboardButton(
+                    text="⚡ За 2-3 часа (+50$)",
+                    callback_data="urg_fast_50",
+                    style="primary",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🕐 Завтра (+20$)",
+                    callback_data="urg_tomorrow_20",
+                    style="danger",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📅 Стандартно (2-5 дней)",
+                    callback_data="urg_standard_0",
+                    style="primary",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Назад", callback_data="order_back_step", style="danger"
+                )
+            ],
         ]
     )
-    text = f"{ORDER_STEP_BADGES['urgency']}\n\n{icon('clock', '◷')} <b>Срочность</b>\nВыберите темп выполнения:"
-    await render_step(event, state, "urgency.jpg", text, kb)
+    text = f"{ORDER_STEP_BADGES['urgency']}\n\n⏱ <b>Срочность выполнения</b>\n\nВыберите желаемый вариант:"
+    await render_step(
+        event,
+        state,
+        "urgency.jpg",
+        text,
+        keyboard,
+    )
 
 
-async def _show_summary_step(event: Message | CallbackQuery, state: FSMContext, record_history: bool = True):
+async def _show_summary_step(
+    event: Message | CallbackQuery, state: FSMContext, record_history: bool = True
+):
     user_id = event.from_user.id
     data = await _restore_order_draft_if_needed(user_id, state)
     _track_user_step(user_id, "summary", event.from_user.username, service_name=data.get("service_name"))
@@ -1884,63 +2571,101 @@ async def _show_summary_step(event: Message | CallbackQuery, state: FSMContext, 
     if record_history:
         await _push_nav_step(state, "summary")
 
-    base_p = float(data.get("service_price") or 0)
-    urg_p = float(data.get("urgency_price") or 0)
-    urgency = data.get("urgency") or "2–5 дней"
-    total_price = _normalize_price_value((base_p + urg_p) if base_p > 0 else 0) or 0
+    base_service_price = float(data.get("service_price") or 0)
+    urg_price = float(data.get("urgency_price") or 0)
+    urgency = data.get("urgency") or "📅 2-5 дней"
+    computed_price = (base_service_price + urg_price) if base_service_price > 0 else 0
 
+    total_price = _normalize_price_value(computed_price) or 0
     if float(total_price) > 0:
-        _lock_user_amount(user_id, total_price, service_name=data.get("service_name"), country=data.get("country"))
+        _lock_user_amount(
+            user_id,
+            total_price,
+            service_name=data.get("service_name"),
+            country=data.get("country"),
+        )
     else:
         _clear_locked_amount(user_id)
 
-    await state.update_data(total_price=total_price, urgency=urgency, curr_code="USD", curr_symbol="$")
+    await state.update_data(
+        total_price=total_price,
+        urgency=urgency,
+        curr_code="USD",
+        curr_symbol="$",
+    )
     await _save_order_draft(user_id, state)
 
-    price_display = f"<b>{_format_num(total_price)}$</b>" if float(total_price) > 0 else "<b>Расчёт менеджера</b>"
+    if float(total_price) > 0:
+        price_display = f"<b>{_format_num(total_price)}$</b>"
+    else:
+        price_display = "<b>Рассчитывается менеджером</b>"
+
     is_special = (data.get("service_name") or "").strip().lower() == "особый заказ"
+    action_btn_text = "✅ Отправить заявку" if is_special else "💳 Перейти к оплате"
+    action_callback = "submit_special_order" if is_special else "go_to_payment"
 
     summary_text = (
         f"{ORDER_STEP_BADGES['summary']}\n\n"
-        f"<b>Сводка заказа</b>\n"
+        "✨ <b>Сводка заказа:</b>\n\n"
         f"• Услуга: <b>{data.get('service_name') or 'Услуга'}</b>\n"
-        f"• Срочность: <b>{urgency}</b>\n"
-        f"• Страна: <b>{data.get('country') or USER_LAST_COUNTRY.get(user_id, 'Россия')}</b>\n"
-        f"• Итого: {price_display}"
+        f"• Срочность: {urgency}\n"
+        f"• Страна: {data.get('country') or USER_LAST_COUNTRY.get(user_id, 'Россия')}\n\n"
+        f"💵 <b>Сумма к оплате: {price_display}</b>"
     )
-    kb = InlineKeyboardMarkup(
+    keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="✓ Отправить заявку" if is_special else "▸ К оплате",
-                    callback_data="submit_special_order" if is_special else "go_to_payment",
+                    text=action_btn_text,
+                    callback_data=action_callback,
                     style="danger",
                 )
             ],
-            [InlineKeyboardButton(text="← Назад", callback_data="order_back_step", style="primary")],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Назад", callback_data="order_back_step", style="primary"
+                )
+            ],
         ]
     )
-    await render_step(event, state, "summary.jpg", summary_text, kb)
+    await render_step(
+        event,
+        state,
+        "summary.jpg",
+        summary_text,
+        keyboard,
+    )
 
 
-async def _navigate_to_step_key(callback: CallbackQuery, state: FSMContext, step_key: str):
+async def _navigate_to_step_key(
+    callback: CallbackQuery, state: FSMContext, step_key: str
+):
     data = await _restore_order_draft_if_needed(callback.from_user.id, state)
     service_name = data.get("service_name") or ""
-    if step_key == "country":
-        await show_country_selection(callback, state, service_name, data.get("service_price", 0), record_history=False)
-        return
-    step_map = {
-        "service": _show_catalog_step,
-        "debt_info": _show_debt_info_step,
-        "debt_wallet": _show_debt_wallet_step,
-        "special_task": _show_special_task_step,
-        "target_location": _show_target_location_step,
-        "target_data": _show_target_data_step,
-        "photos": _show_photos_step,
-        "urgency": _show_urgency_step,
-        "summary": _show_summary_step,
-    }
-    await step_map.get(step_key, _show_catalog_step)(callback, state, record_history=False)
+    if step_key == "service":
+        await _show_catalog_step(callback, state, record_history=False)
+    elif step_key == "debt_info":
+        await _show_debt_info_step(callback, state, record_history=False)
+    elif step_key == "debt_wallet":
+        await _show_debt_wallet_step(callback, state, record_history=False)
+    elif step_key == "special_task":
+        await _show_special_task_step(callback, state, record_history=False)
+    elif step_key == "country":
+        await show_country_selection(
+            callback, state, service_name, data.get("service_price", 0), record_history=False
+        )
+    elif step_key == "target_location":
+        await _show_target_location_step(callback, state, record_history=False)
+    elif step_key == "target_data":
+        await _show_target_data_step(callback, state, record_history=False)
+    elif step_key == "photos":
+        await _show_photos_step(callback, state, record_history=False)
+    elif step_key == "urgency":
+        await _show_urgency_step(callback, state, record_history=False)
+    elif step_key == "summary":
+        await _show_summary_step(callback, state, record_history=False)
+    else:
+        await _show_catalog_step(callback, state, record_history=False)
 
 
 @router.callback_query(F.data == "order_back_step")
@@ -1972,7 +2697,7 @@ async def cb_order_back_step(callback: CallbackQuery, state: FSMContext):
         if history and history[-1] == "summary":
             history.pop()
         await state.update_data(nav_history=history)
-        if service_name and service_name.strip().lower() != "особый заказ":
+        if service_name and (service_name or "").strip().lower() != "особый заказ":
             await _show_summary_step(callback, state, record_history=False)
             return
         if data.get("country") or data.get("urgency"):
@@ -1982,51 +2707,79 @@ async def cb_order_back_step(callback: CallbackQuery, state: FSMContext):
         return
 
     prev_step = await _pop_nav_step(state, current_key)
+
     if prev_step and prev_step != current_key:
         await _navigate_to_step_key(callback, state, prev_step)
         return
 
-    fallback_order = {
-        OrderForm.debt_info.state: "service",
-        OrderForm.debt_wallet.state: "debt_info",
-        OrderForm.special_task.state: "service",
-        OrderForm.country.state: "debt_wallet" if service_name == "Выбить долг" else ("special_task" if service_name == "Особый заказ" else "service"),
-        OrderForm.target_location.state: "country",
-        OrderForm.target_data.state: "target_location",
-        OrderForm.photos.state: "target_data",
-        OrderForm.urgency.state: "photos",
-        OrderForm.summary.state: "urgency",
-    }
-    await _navigate_to_step_key(callback, state, fallback_order.get(current_state, "service"))
+    if current_state == OrderForm.debt_info.state:
+        await _show_catalog_step(callback, state, record_history=False)
+    elif current_state == OrderForm.debt_wallet.state:
+        await _show_debt_info_step(callback, state, record_history=False)
+    elif current_state == OrderForm.special_task.state:
+        await _show_catalog_step(callback, state, record_history=False)
+    elif current_state == OrderForm.country.state:
+        if service_name == "Выбить долг":
+            await _show_debt_wallet_step(callback, state, record_history=False)
+        elif service_name == "Особый заказ":
+            await _show_special_task_step(callback, state, record_history=False)
+        else:
+            await _show_catalog_step(callback, state, record_history=False)
+    elif current_state == OrderForm.target_location.state:
+        await show_country_selection(
+            callback, state, service_name, data.get("service_price", 0), record_history=False
+        )
+    elif current_state == OrderForm.target_data.state:
+        await _show_target_location_step(callback, state, record_history=False)
+    elif current_state == OrderForm.photos.state:
+        await _show_target_data_step(callback, state, record_history=False)
+    elif current_state == OrderForm.urgency.state:
+        await _show_photos_step(callback, state, record_history=False)
+    elif current_state == OrderForm.summary.state:
+        await _show_urgency_step(callback, state, record_history=False)
+    else:
+        await _show_catalog_step(callback, state, record_history=False)
 
 
-# --- Команды персонала и админа ---
+# === АДМИНСКИЕ И МЕНЕДЖЕРСКИЕ КОМАНДЫ ===
 @router.message(Command("ban"))
 async def cmd_ban_user(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
     args = message.text.split(maxsplit=1)
-    if len(args) < 2 or not args[1].strip().isdigit():
-        await message.reply("Использование: <code>/ban &lt;user_id&gt;</code>", parse_mode="HTML")
+    if len(args) < 2:
+        await message.reply(
+            "❌ Использование: `/ban <user_id>`", parse_mode="Markdown"
+        )
         return
-    user_id = int(args[1].strip())
-    BANNED_USERS.add(user_id)
-    queue_db(("ban_add", user_id))
-    _cancel_abandoned_reminder(user_id)
-    _clear_back_after_service_flags(user_id)
-    _close_dialog_state(user_id)
-    USER_LAST_BROADCAST.pop(user_id, None)
-    CARD_PAYMENTS.pop(user_id, None)
-    PROBLEM_USERS.pop(user_id, None)
-    _clear_order_draft(user_id)
-    _clear_user_bill(user_id)
-    _clear_locked_amount(user_id)
-    for t in TICKETS.values():
-        if t.get("user_id") == user_id:
-            t["status"] = "Закрыто (бан)"
-    if message.from_user.id == user_id:
-        await state.clear()
-    await message.reply(f"Пользователь <code>{user_id}</code> заблокирован.", parse_mode="HTML")
+    target = args[1].strip()
+    if target.isdigit():
+        user_id = int(target)
+        BANNED_USERS.add(user_id)
+        queue_db(("ban_add", user_id))
+        _cancel_abandoned_reminder(user_id)
+        _clear_back_after_service_flags(user_id)
+        _close_dialog_state(user_id)
+        USER_LAST_BROADCAST.pop(user_id, None)
+        CARD_PAYMENTS.pop(user_id, None)
+        PROBLEM_USERS.pop(user_id, None)
+        _clear_order_draft(user_id)
+        USER_BILLS.pop(user_id, None)
+        queue_db(("bill_delete", user_id))
+        _clear_locked_amount(user_id)
+        for t in TICKETS.values():
+            if t.get("user_id") == user_id:
+                t["status"] = "🔒 Закрыто (бан)"
+        if message.bot and message.from_user.id == user_id:
+            await state.clear()
+        await message.reply(
+            f"✅ Пользователь с ID <code>{user_id}</code> заблокирован. Все напоминания, диалоги, рассылки и активные состояния остановлены.",
+            parse_mode="HTML",
+        )
+    else:
+        await message.reply(
+            "❌ Укажите корректный числовой ID.", parse_mode="Markdown"
+        )
 
 
 @router.message(Command("unban"))
@@ -2034,48 +2787,75 @@ async def cmd_unban_user(message: Message):
     if not is_admin(message.from_user.id):
         return
     args = message.text.split(maxsplit=1)
-    if len(args) < 2 or not args[1].strip().isdigit():
-        await message.reply("Использование: <code>/unban &lt;user_id&gt;</code>", parse_mode="HTML")
+    if len(args) < 2:
+        await message.reply(
+            "❌ Использование: `/unban <user_id>`", parse_mode="Markdown"
+        )
         return
-    user_id = int(args[1].strip())
-    BANNED_USERS.discard(user_id)
-    queue_db(("ban_remove", user_id))
-    await message.reply(f"Пользователь <code>{user_id}</code> разблокирован.", parse_mode="HTML")
+    target = args[1].strip()
+    if target.isdigit():
+        user_id = int(target)
+        BANNED_USERS.discard(user_id)
+        queue_db(("ban_remove", user_id))
+        await message.reply(
+            f"✅ Пользователь с ID <code>{user_id}</code> разблокирован.",
+            parse_mode="HTML",
+        )
+    else:
+        await message.reply(
+            "❌ Укажите корректный числовой ID.", parse_mode="Markdown"
+        )
 
 
-async def _set_order_status_and_notify(bot: Bot, target_user_id: int, new_status: str, order_idx: int | None = None) -> tuple[bool, str]:
+async def _set_order_status_and_notify(
+    bot: Bot,
+    target_user_id: int,
+    new_status: str,
+    order_idx: int | None = None,
+) -> tuple[bool, str]:
     if target_user_id in BANNED_USERS:
         return False, "Пользователь заблокирован"
 
     orders = USER_ORDERS.get(target_user_id, [])
     service_title = "Ваш заказ"
+
     if orders:
-        idx = order_idx if (order_idx is not None and 0 <= order_idx < len(orders)) else -1
-        orders[idx]["status"] = new_status
-        service_title = orders[idx].get("service_name") or service_title
-        if idx == -1:
-            queue_db(("order_set_last_status", target_user_id, new_status))
+        if order_idx is not None and 0 <= order_idx < len(orders):
+            orders[order_idx]["status"] = new_status
+            service_title = orders[order_idx].get("service_name") or service_title
+            queue_db(("order_set_index_status", target_user_id, order_idx, new_status))
         else:
-            queue_db(("order_set_index_status", target_user_id, idx, new_status))
+            orders[-1]["status"] = new_status
+            service_title = orders[-1].get("service_name") or service_title
+            queue_db(("order_set_last_status", target_user_id, new_status))
     else:
-        service_title = (USER_BILLS.get(target_user_id) or {}).get("service_name") or (USER_PROFILES.get(target_user_id) or {}).get("last_service") or service_title
+        bill = USER_BILLS.get(target_user_id) or {}
+        if bill.get("service_name"):
+            service_title = bill["service_name"]
+        elif USER_PROFILES.get(target_user_id, {}).get("last_service"):
+            service_title = USER_PROFILES[target_user_id]["last_service"]
 
     if "выполнен" in new_status.lower():
         _cancel_abandoned_reminder(target_user_id)
         _clear_back_after_service_flags(target_user_id)
         _clear_order_draft(target_user_id)
         CARD_PAYMENTS.pop(target_user_id, None)
-        _clear_user_bill(target_user_id)
+        USER_BILLS.pop(target_user_id, None)
+        queue_db(("bill_delete", target_user_id))
         _clear_locked_amount(target_user_id)
 
     try:
         await bot.send_message(
             chat_id=target_user_id,
-            text=f"<b>Статус заказа: {new_status}</b>\n• Позиция: <b>{service_title}</b>",
+            text=(
+                f"📌 <b>Статус вашего заказа обновлен: {new_status}</b>\n\n"
+                f"• Услуга / заказ: <b>{service_title}</b>"
+            ),
             parse_mode="HTML",
         )
     except Exception:
         pass
+
     return True, service_title
 
 
@@ -2085,43 +2865,109 @@ async def cmd_work_order(message: Message):
         return
     args = message.text.split(maxsplit=1)
     if len(args) < 2 or not args[1].strip().isdigit():
-        await message.reply("Использование: <code>/work &lt;user_id&gt;</code>", parse_mode="HTML")
+        await message.reply(
+            "❌ Использование: `/work <user_id>`\nПример: `/work 4324324`",
+            parse_mode="Markdown",
+        )
         return
-    uid = int(args[1].strip())
-    if not USER_ORDERS.get(uid):
-        await message.reply(f"У <code>{uid}</code> нет заказов.", parse_mode="HTML")
+
+    target_user_id = int(args[1].strip())
+    if target_user_id in BANNED_USERS:
+        await message.reply("❌ Пользователь заблокирован.")
         return
-    ok, title = await _set_order_status_and_notify(message.bot, uid, "В работе")
+    if not USER_ORDERS.get(target_user_id):
+        await message.reply(
+            f"❌ У пользователя <code>{target_user_id}</code> нет заказов.",
+            parse_mode="HTML",
+        )
+        return
+
+    ok, service_title = await _set_order_status_and_notify(
+        message.bot, target_user_id, "⚙️ В работе"
+    )
     if ok:
-        await message.reply(f"Заказ <code>{uid}</code> (<b>{title}</b>) переведён в статус <b>В работе</b>.", parse_mode="HTML")
+        await message.reply(
+            f"✅ Заказ пользователя <code>{target_user_id}</code> "
+            f"(<b>{service_title}</b>) переведен в статус <b>В работе</b>.",
+            parse_mode="HTML",
+        )
 
 
 @router.message(Command("bill"))
 async def cmd_bill_user(message: Message, state: FSMContext):
     if not is_staff(message.from_user.id):
         return
+
     args = message.text.split(maxsplit=1)
     if len(args) < 2:
-        await message.reply("Пример: <code>/bill 282810030 особый заказ 220$</code>", parse_mode="HTML")
+        await message.reply(
+            "❌ Использование: `/bill <user_id или @username> <услуга> <сумма$>`\nПример: `/bill"
+            " 282810030 особый заказ 220$`",
+            parse_mode="Markdown",
+        )
         return
+
     parts = args[1].strip().split()
     if len(parts) < 2:
-        await message.reply("Укажите ID/@username, услугу и сумму.", parse_mode="HTML")
+        await message.reply(
+            "❌ Укажите корректный `user_id` или `@username`, название услуги и сумму.\nПример:"
+            " `/bill 282810030 особый заказ 220$`",
+            parse_mode="Markdown",
+        )
         return
+
     if is_manager(message.from_user.id) and not is_admin(message.from_user.id):
-        forbidden = find_forbidden_requisites_for_manager(" ".join(parts[1:]))
+        bill_body_text = " ".join(parts[1:])
+        forbidden = find_forbidden_requisites_for_manager(bill_body_text)
         if forbidden:
-            await message.reply(f"Запрещено: обнаружен {forbidden}.")
+            await message.reply(
+                f"🚫 Отправка запрещена: обнаружен {forbidden}. Менеджеру нельзя передавать ссылки и адреса криптокошельков."
+            )
             return
-    uid = _resolve_target_user_id(parts[0])
-    if uid is None:
-        await message.reply("Не найден клиент.", parse_mode="HTML")
+
+    target_user_id = _resolve_target_user_id(parts[0])
+    if target_user_id is None:
+        await message.reply(
+            "❌ Укажите корректный числовой `user_id` или известный боту `@username` клиента.",
+            parse_mode="Markdown",
+        )
         return
-    service_name, parsed = _parse_bill_input(" ".join(parts[1:]), default_service="Особый заказ")
-    if service_name is None:
-        await message.reply(parsed, parse_mode="HTML")
+
+    if target_user_id in BANNED_USERS:
+        await message.reply("❌ Пользователь заблокирован.")
         return
-    _, reply_msg = await _issue_bill_to_client(message.bot, message.from_user.id, state, uid, service_name, parsed)
+
+    raw_amount = (
+        parts[-1]
+        .replace("$", "")
+        .replace("usd", "")
+        .replace("USD", "")
+        .replace(",", ".")
+        .strip()
+    )
+    try:
+        amount_usd = float(raw_amount)
+        if amount_usd <= 0:
+            raise ValueError()
+    except ValueError:
+        await message.reply(
+            "❌ Некорректная сумма. Пример: `/bill 282810030 особый заказ 220$`",
+            parse_mode="Markdown",
+        )
+        return
+
+    service_name = " ".join(parts[1:-1]).strip() if len(parts) > 2 else "Особый заказ"
+    if not service_name:
+        service_name = "Особый заказ"
+
+    _, reply_msg = await _issue_bill_to_client(
+        bot=message.bot,
+        caller_id=message.from_user.id,
+        caller_state=state,
+        target_user_id=target_user_id,
+        service_name=service_name,
+        amount_usd=amount_usd,
+    )
     await message.reply(reply_msg, parse_mode="HTML")
 
 
@@ -2131,44 +2977,81 @@ async def cmd_send_to_user(message: Message):
         return
     args = message.text.split(maxsplit=2)
     if len(args) < 3:
-        await message.reply("Использование: <code>/send &lt;user_id&gt; &lt;текст&gt;</code>", parse_mode="HTML")
+        await message.reply(
+            "❌ Использование: `/send <user_id или @username> <текст сообщения>`",
+            parse_mode="Markdown",
+        )
         return
-    uid = _resolve_target_user_id(args[1].strip())
-    if uid is None:
-        await message.reply("Не найден клиент.", parse_mode="HTML")
-        return
+    target_raw = args[1].strip()
     text_to_send = args[2].strip()
+    target_user_id = _resolve_target_user_id(target_raw)
+    if target_user_id is None:
+        await message.reply(
+            "❌ Укажите корректный числовой ID или известный боту `@username` пользователя.",
+            parse_mode="Markdown",
+        )
+        return
+
+    if target_user_id in BANNED_USERS:
+        await message.reply("❌ Пользователь заблокирован.")
+        return
+
     if is_manager(message.from_user.id) and not is_admin(message.from_user.id):
         forbidden = find_forbidden_requisites_for_manager(text_to_send)
         if forbidden:
-            await message.reply(f"Запрещено: обнаружен {forbidden}.")
+            await message.reply(
+                f"🚫 Отправка запрещена: обнаружен {forbidden}. Менеджеру нельзя передавать ссылки и адреса криптокошельков."
+            )
             return
-    ok, err = await _deliver_send_message_to_client(message.bot, uid, text_to_send, staff_id=message.from_user.id)
-    await message.reply(f"Отправлено <code>{uid}</code>." if ok else f"Ошибка: {err}", parse_mode="HTML")
+
+    ok, err_text = await _deliver_send_message_to_client(
+        message.bot,
+        target_user_id=target_user_id,
+        text_to_send=text_to_send,
+        prefix="💬 <b>Сообщение от менеджера:</b>",
+        staff_id=message.from_user.id,
+    )
+    if ok:
+        await message.reply(
+            f"✅ Сообщение отправлено пользователю <code>{target_user_id}</code>.",
+            parse_mode="HTML",
+        )
+    else:
+        await message.reply(f"❌ Не удалось отправить сообщение: {err_text}")
 
 
 @router.message(Command("roll"))
 async def cmd_roll_funnel(message: Message):
     if not is_staff(message.from_user.id):
         return
-    active_uids = [u for u in KNOWN_USERS if u not in BANNED_USERS]
+
+    active_uids = [uid for uid in KNOWN_USERS.keys() if uid not in BANNED_USERS]
     if not active_uids:
-        await message.reply("Активных клиентов пока нет.")
+        await message.reply("📊 <b>Воронка и активность:</b> пока нет активных клиентов.", parse_mode="HTML")
         return
+
     active_uids.sort(
         key=lambda u: (USER_PROFILES.get(u, {}).get("last_seen") or KNOWN_USERS.get(u) or datetime.datetime.min),
         reverse=True,
     )
-    lines = [f"<b>Активность клиентов ({len(active_uids)})</b>\n"]
+
+    lines = [f"📊 <b>Воронка и активность клиентов ({len(active_uids)} чел.):</b>\n"]
     for idx, uid in enumerate(active_uids[:30], 1):
         prof = USER_PROFILES.get(uid, {})
-        tag = f"@{prof['username']}" if prof.get("username") else "без @username"
+        uname = prof.get("username")
+        tag = f"@{uname}" if uname else "без @username"
+        step = prof.get("max_step") or STEP_LABELS.get("catalog")
+        service = prof.get("last_service") or (USER_BILLS.get(uid) or {}).get("service_name") or "не выбрана"
+        status = _get_latest_order_status(uid)
         lines.append(
-            f"{idx}. {tag} · <code>{uid}</code>\n"
-            f"   Этап: <b>{prof.get('max_step') or STEP_LABELS['catalog']}</b> · "
-            f"Услуга: <b>{prof.get('last_service') or '—'}</b> · "
-            f"Статус: <b>{_get_latest_order_status(uid)}</b>"
+            f"{idx}. {tag} | ID: <code>{uid}</code>\n"
+            f"   • Этап: <b>{step}</b>\n"
+            f"   • Услуга / заполнялось: <b>{service}</b>\n"
+            f"   • Статус заказа: <b>{status}</b>"
         )
+    if len(active_uids) > 30:
+        lines.append(f"\n<i>Показаны 30 самых свежих клиентов из {len(active_uids)}.</i>")
+
     await message.reply("\n".join(lines), parse_mode="HTML")
 
 
@@ -2176,45 +3059,85 @@ async def cmd_roll_funnel(message: Message):
 async def cmd_aid_problem_users(message: Message):
     if not is_staff(message.from_user.id):
         return
-    entries = [(u, info) for u, info in PROBLEM_USERS.items() if u not in BANNED_USERS and info.get("kind") != "unpaid_checkout"]
-    if not entries:
-        await message.reply("Особых обращений сейчас нет.")
+
+    problem_entries = []
+    for uid, info in PROBLEM_USERS.items():
+        if uid in BANNED_USERS or info.get("kind") == "unpaid_checkout":
+            continue
+        problem_entries.append((uid, info))
+
+    known_problem_uids = {u for u, _ in problem_entries}
+    for t in TICKETS.values():
+        uid = t.get("user_id")
+        if not uid or uid in BANNED_USERS or uid in known_problem_uids:
+            continue
+        if t.get("kind") in ("support", "payment_help", "card_invoice", "special_order") and t.get("status") != "🔒 Закрыто":
+            prof = USER_PROFILES.get(uid, {})
+            problem_entries.append((
+                uid,
+                {
+                    "kind": t.get("kind"),
+                    "step": prof.get("max_step") or "Обращение",
+                    "query": "",
+                    "data": t.get("extra_data") or {},
+                    "updated_at": datetime.datetime.now(),
+                },
+            ))
+            known_problem_uids.add(uid)
+
+    if not problem_entries:
+        await message.reply("🆘 <b>Проблемные клиенты:</b> сейчас нет клиентов в особых ветках, проблемах с оплатой или поддержке.", parse_mode="HTML")
         return
-    lines = [f"<b>Обращения в работе ({len(entries)})</b>\n"]
-    for idx, (uid, info) in enumerate(entries[:30], 1):
+
+    kind_titles = {
+        "special_order": "🎯 Особый заказ",
+        "payment_help": "💳 Проблема с оплатой",
+        "card_invoice": "💳 Запрос реквизитов картой",
+        "support": "💬 Поддержка",
+        "send_reply": "↩️ Переписка по обращению",
+    }
+
+    lines = [f"🆘 <b>Проблемные клиенты ({len(problem_entries)}):</b>\n"]
+    for idx, (uid, info) in enumerate(problem_entries[:30], 1):
         prof = USER_PROFILES.get(uid, {})
-        tag = f"@{prof['username']}" if prof.get("username") else "без @username"
-        lines.append(f"{idx}. {tag} · <code>{uid}</code> · <b>{info.get('step')}</b> · {info.get('query') or '—'}")
+        uname = prof.get("username")
+        tag = f"@{uname}" if uname else "без @username"
+        k_title = kind_titles.get(info.get("kind", ""), info.get("kind", "Обращение"))
+        step = info.get("step") or prof.get("max_step") or "—"
+        query_str = info.get("query") or "—"
+        d = info.get("data") or {}
+        filled_parts = []
+        for field_key, label in (
+            ("service_name", "услуга"),
+            ("country", "страна"),
+            ("target_location", "локация"),
+            ("target_data", "цель"),
+            ("special_task", "задача"),
+            ("debt_info", "долг"),
+            ("debt_wallet", "кошелек"),
+            ("urgency", "срочность"),
+            ("total_price", "сумма$"),
+        ):
+            if d.get(field_key):
+                filled_parts.append(f"{label}: {d[field_key]}")
+        filled_str = ", ".join(filled_parts) if filled_parts else "нет доп. данных"
+
+        lines.append(
+            f"{idx}. <b>{k_title}</b> — {tag} | ID: <code>{uid}</code>\n"
+            f"   • Этап: <b>{step}</b>\n"
+            f"   • Запрос: {query_str}\n"
+            f"   • Данные: {filled_str}"
+        )
+
     await message.reply("\n".join(lines), parse_mode="HTML")
 
 
-@router.message(Command("clear_cache"))
-async def cmd_clear_cache(message: Message):
-    if not is_admin(message.from_user.id):
-        return
-    BANNER_CACHE.clear()
-    init_banners_map()
-    await message.reply("Кэш баннеров очищен.")
-
-
-@router.message(Command("list"))
-async def cmd_list_details(message: Message):
-    if not is_admin(message.from_user.id):
-        return
-    users_count = len([u for u in KNOWN_USERS if u not in BANNED_USERS])
-    paid_count = sum(len(_get_client_paid_orders(u)) for u in set(USER_ORDERS) | set(KNOWN_USERS) if u not in BANNED_USERS)
-    await message.reply(
-        f"<b>Статистика</b>\n• Пользователей: <b>{users_count}</b>\n• Оплаченных заказов: <b>{paid_count}</b>\n• В бане: <b>{len(BANNED_USERS)}</b>",
-        parse_mode="HTML",
-    )
-
-
-# --- Возврат из напоминания и диалоги ---
 async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContext):
     user_id = callback.from_user.id
     if user_id in BANNED_USERS:
         return
     await _fast_answer_cb(callback)
+
     _touch_user_activity(user_id, callback.from_user.username)
     data = await _restore_order_draft_if_needed(user_id, state)
     bill = USER_BILLS.get(user_id) or {}
@@ -2222,7 +3145,7 @@ async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContex
     prof = USER_PROFILES.get(user_id) or {}
     prob_data = (PROBLEM_USERS.get(user_id) or {}).get("data") or {}
 
-    has_ctx = bool(
+    has_order_ctx = bool(
         data.get("service_name")
         or data.get("total_price") is not None
         or data.get("service_price") is not None
@@ -2230,22 +3153,54 @@ async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContex
         or bill
         or locked
         or prob_data.get("service_name")
+        or prob_data.get("total_price") is not None
         or prof.get("last_service")
     )
-    if has_ctx:
-        country = data.get("country") or bill.get("country") or locked.get("country") or prob_data.get("country") or USER_LAST_COUNTRY.get(user_id, "Россия")
-        service = data.get("service_name") or bill.get("service_name") or locked.get("service_name") or prob_data.get("service_name") or prof.get("last_service") or "Услуга"
-        price = (
-            data.get("total_price")
-            if (data.get("total_price") and float(data.get("total_price")) > 0)
-            else (
-                float(data.get("service_price") or 0) + float(data.get("urgency_price") or 0)
-                if (data.get("service_price") and float(data.get("service_price")) > 0)
-                else (bill.get("total_price") or locked.get("total_price") or 100)
-            )
+
+    if has_order_ctx:
+        restored_country = (
+            data.get("country")
+            or bill.get("country")
+            or locked.get("country")
+            or prob_data.get("country")
+            or USER_LAST_COUNTRY.get(user_id, "Россия")
         )
-        await state.update_data(**{**prob_data, **dict(data), "service_name": service, "country": country, "curr_code": "USD", "curr_symbol": "$", "total_price": price})
+        restored_service = (
+            data.get("service_name")
+            or bill.get("service_name")
+            or locked.get("service_name")
+            or prob_data.get("service_name")
+            or prof.get("last_service")
+            or "Услуга"
+        )
+        if data.get("total_price") is not None and float(data.get("total_price") or 0) > 0:
+            restored_price = data.get("total_price")
+        elif data.get("service_price") is not None and float(data.get("service_price") or 0) > 0:
+            restored_price = float(data.get("service_price") or 0) + float(data.get("urgency_price") or 0)
+        elif bill and _normalize_price_value(bill.get("total_price")) is not None and float(bill.get("total_price")) > 0:
+            restored_price = bill.get("total_price")
+        elif locked and _normalize_price_value(locked.get("total_price")) is not None and float(locked.get("total_price")) > 0:
+            restored_price = locked.get("total_price")
+        else:
+            restored_price = 100
+
+        merged_ctx = {**prob_data, **dict(data)}
+        merged_ctx.update({
+            "service_name": restored_service,
+            "country": restored_country,
+            "curr_code": "USD",
+            "curr_symbol": "$",
+            "total_price": restored_price,
+        })
+        await state.update_data(**merged_ctx)
         await _save_order_draft(user_id, state)
+        _track_user_step(
+            user_id,
+            "payment",
+            callback.from_user.username,
+            service_name=restored_service,
+        )
+        await state.set_state(OrderForm.payment)
         await process_go_to_payment(callback, state)
     else:
         await _show_catalog_step(callback, state, record_history=True)
@@ -2253,34 +3208,49 @@ async def _restore_or_go_order_on_back(callback: CallbackQuery, state: FSMContex
 
 @router.callback_query(F.data == "abandoned_back_to_payment")
 async def cb_abandoned_back_to_payment(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id in BANNED_USERS:
+    user_id = callback.from_user.id
+    if user_id in BANNED_USERS:
         return
-    _cancel_abandoned_reminder(callback.from_user.id)
+    _cancel_abandoned_reminder(user_id)
     await _restore_or_go_order_on_back(callback, state)
 
 
+# === КЛИЕНТСКИЕ КНОПКИ ПОД СООБЩЕНИЕМ ОТ МЕНЕДЖЕРА ===
 @router.callback_query(F.data == "client_reply_manager")
 async def cb_client_reply_manager(callback: CallbackQuery, state: FSMContext):
     user_id = callback.from_user.id
     _touch_user_activity(user_id, callback.from_user.username)
     dlg = ACTIVE_DIALOGS.get(user_id)
     if not dlg or dlg.get("closed"):
-        await _fast_answer_cb(callback, "Обращение закрыто.", show_alert=True)
+        await _fast_answer_cb(callback, "🔒 Это обращение уже закрыто.", show_alert=True)
         return
+
     await _fast_answer_cb(callback)
     await state.set_state(ClientReplyForm.waiting_message)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✕ Закрыть", callback_data="client_close_dialog", style="danger")]])
-    await callback.message.answer("Напишите сообщение менеджеру (можно прикрепить фото):", reply_markup=kb)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="🔒🏠 Закрыть обращение",
+                callback_data="client_close_dialog",
+                style="danger",
+            )
+        ]]
+    )
+    await callback.message.answer(
+        "✍️ <b>Напишите ваш вопрос или сообщение менеджеру</b> (можно прикрепить фото):",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
 
 
 @router.callback_query(F.data == "client_close_dialog")
 async def cb_client_close_dialog(callback: CallbackQuery, state: FSMContext):
-    await _fast_answer_cb(callback, "Обращение закрыто")
+    await _fast_answer_cb(callback, "🔒 Обращение закрыто")
     user_id = callback.from_user.id
     _close_dialog_state(user_id)
     for t in TICKETS.values():
-        if t.get("user_id") == user_id and t.get("status") != "Закрыто":
-            t["status"] = "Закрыто"
+        if t.get("user_id") == user_id and t.get("status") != "🔒 Закрыто":
+            t["status"] = "🔒 Закрыто"
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
     except Exception:
@@ -2297,195 +3267,369 @@ async def process_client_reply_to_manager(message: Message, state: FSMContext):
         await state.clear()
         await show_main_menu(message, state)
         return
+
     _arm_dialog_timer(message.bot, user.id, dlg.get("last_staff_id"))
     user_tag = f"@{user.username}" if user.username else "без @username"
     photo_id = message.photo[-1].file_id if message.photo else None
-    client_text = (message.caption or message.text or "").strip() or "(фото)"
+    client_text = (message.caption or message.text or "").strip() or "(без текста, фото)"
+
+    prof_data = {
+        "service_name": USER_PROFILES.get(user.id, {}).get("last_service"),
+        "country": USER_LAST_COUNTRY.get(user.id),
+    }
+    body = (
+        f"• От клиента: {user_tag} (ID: <code>{user.id}</code>)\n"
+        f"• Сообщение: {client_text}"
+    )
     await _send_staff_ticket_menu(
         bot=message.bot,
         user_id=user.id,
         kind="send_reply",
-        header_title="<b>Ответ клиента</b>",
-        body_text=f"• Клиент: {user_tag} (<code>{user.id}</code>)\n• Сообщение: {client_text}",
-        extra_data={"service_name": USER_PROFILES.get(user.id, {}).get("last_service"), "country": USER_LAST_COUNTRY.get(user.id)},
+        header_title="↩️ <b>Ответ клиента по обращению</b>",
+        body_text=body,
+        extra_data=prof_data,
         photo_id=photo_id,
     )
+
     await state.clear()
-    await message.answer("Сообщение отправлено менеджеру.")
+    await message.answer(
+        "✅ <b>Сообщение отправлено менеджеру!</b> Вы можете нажать кнопку под прошлым сообщением, чтобы задать еще вопрос, или закрыть обращение.",
+        parse_mode="HTML",
+    )
 
 
-# --- Обработчики кнопок персонала ---
+# === ОБРАБОТЧИКИ МЕНЮШЕК ОБРАЩЕНИЙ И ЗАКАЗОВ У МЕНЕДЖЕРА / АДМИНА ===
 @router.callback_query(F.data == "staff_cancel_mode")
 async def cb_staff_cancel_mode(callback: CallbackQuery, state: FSMContext):
     if not is_staff(callback.from_user.id):
-        await _fast_answer_cb(callback, "Нет прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
     await state.clear()
-    await _fast_answer_cb(callback, "Отменено")
+    await _fast_answer_cb(callback, "❌ Режим ввода отменен")
     try:
-        await callback.message.edit_text("Режим ввода отменён.")
+        await callback.message.edit_text("❌ Режим ввода отменен.")
     except Exception:
         pass
 
 
 @router.callback_query(F.data.startswith("tkt_noop_"))
 async def cb_ticket_noop(callback: CallbackQuery):
-    await _fast_answer_cb(callback, "Обращение закрыто")
+    await _fast_answer_cb(callback, "🔒 Обращение уже закрыто", show_alert=False)
+
+
+async def _close_ticket_by_id(bot: Bot, tid: int, target_user_id: int | None = None):
+    ticket = TICKETS.get(tid)
+    uid = target_user_id or (ticket.get("user_id") if ticket else None)
+    if ticket:
+        ticket["status"] = "🔒 Закрыто"
+        uid = uid or ticket.get("user_id")
+    if uid:
+        _close_dialog_state(uid)
+        PROBLEM_USERS.pop(uid, None)
+
+    closed_kb = _build_ticket_keyboard(tid, user_id=uid or 0, kind=(ticket.get("kind") if ticket else "support"), closed=True)
+    if ticket:
+        for staff_id, msg_id in ticket.get("staff_msgs", {}).items():
+            try:
+                await bot.edit_message_reply_markup(
+                    chat_id=staff_id,
+                    message_id=msg_id,
+                    reply_markup=closed_kb,
+                )
+            except Exception:
+                pass
 
 
 @router.callback_query(F.data.startswith("tkt_close_"))
 async def cb_ticket_close(callback: CallbackQuery):
     if not is_staff(callback.from_user.id):
-        await _fast_answer_cb(callback, "Нет прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
-    tid = int(callback.data.split("_")[-1])
+    try:
+        tid = int(callback.data.split("_")[-1])
+    except ValueError:
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
+        return
+
     ticket = TICKETS.get(tid)
     if not ticket:
-        await _fast_answer_cb(callback, "Не найдено", show_alert=True)
+        await _fast_answer_cb(callback, "Обращение не найдено", show_alert=True)
         return
-    ticket["status"] = "Закрыто"
-    uid = ticket.get("user_id")
-    if uid:
-        _close_dialog_state(uid)
-        PROBLEM_USERS.pop(uid, None)
-    closed_kb = _build_ticket_keyboard(tid, user_id=uid or 0, kind=ticket["kind"], closed=True)
-    for staff_id, msg_id in ticket.get("staff_msgs", {}).items():
-        try:
-            await callback.bot.edit_message_reply_markup(chat_id=staff_id, message_id=msg_id, reply_markup=closed_kb)
-        except Exception:
-            pass
-    await _fast_answer_cb(callback, "Закрыто")
+
+    await _close_ticket_by_id(callback.bot, tid, ticket.get("user_id"))
+    try:
+        await callback.message.edit_reply_markup(
+            reply_markup=_build_ticket_keyboard(tid, user_id=ticket["user_id"], kind=ticket["kind"], closed=True)
+        )
+    except Exception:
+        pass
+    await _fast_answer_cb(callback, "🔒 Обращение закрыто")
 
 
 @router.callback_query(F.data.startswith("order_close_"))
 async def cb_order_close_dialog(callback: CallbackQuery):
     if not is_staff(callback.from_user.id):
-        await _fast_answer_cb(callback, "Нет прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
-    uid = int(callback.data.split("_")[-1])
-    _close_dialog_state(uid)
-    PROBLEM_USERS.pop(uid, None)
+    try:
+        target_user_id = int(callback.data.split("_")[-1])
+    except ValueError:
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
+        return
+
+    _close_dialog_state(target_user_id)
+    PROBLEM_USERS.pop(target_user_id, None)
     for t in TICKETS.values():
-        if t.get("user_id") == uid:
-            t["status"] = "Закрыто"
-    await _fast_answer_cb(callback, "Закрыто")
+        if t.get("user_id") == target_user_id:
+            t["status"] = "🔒 Закрыто"
+    await _fast_answer_cb(callback, "🔒 Обращение / диалог закрыт")
 
 
-async def _enter_staff_mode(callback: CallbackQuery, state: FSMContext, fsm_state: State, mode_key: str, target_user_id: int, tid: int | None = None, part_num: int | None = None):
+async def _enter_staff_mode(
+    callback: CallbackQuery,
+    state: FSMContext,
+    fsm_state: State,
+    mode_key: str,
+    target_user_id: int,
+    tid: int | None = None,
+    part_num: int | None = None,
+):
     await _fast_answer_cb(callback)
     await state.set_state(fsm_state)
-    await state.update_data(reply_target_user_id=target_user_id, reply_ticket_id=tid, card_part_num=part_num)
-    await callback.message.answer(_build_staff_action_guide(mode_key, target_user_id, part_num=part_num), reply_markup=_build_cancel_keyboard(), parse_mode="HTML")
+    await state.update_data(
+        reply_target_user_id=target_user_id,
+        reply_ticket_id=tid,
+        card_part_num=part_num,
+    )
+    await callback.message.answer(
+        _build_staff_action_guide(mode_key, target_user_id, part_num=part_num),
+        reply_markup=_build_cancel_keyboard(),
+        parse_mode="HTML",
+    )
 
 
 @router.callback_query(F.data.startswith("card_req_"))
 async def cb_card_req_mode(callback: CallbackQuery, state: FSMContext):
     if not is_staff(callback.from_user.id):
-        await _fast_answer_cb(callback, "Нет прав", show_alert=True)
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
     parts = callback.data.split("_")
-    uid = int(parts[2])
-    part_num = int(parts[3]) if len(parts) > 3 else None
-    await _enter_staff_mode(callback, state, StaffDirectForm.waiting_card_requisites, "card_req", uid, part_num=part_num)
+    try:
+        target_user_id = int(parts[2])
+        part_num = int(parts[3]) if len(parts) > 3 else None
+    except (IndexError, ValueError):
+        await _fast_answer_cb(callback, "Ошибка данных", show_alert=True)
+        return
+    await _enter_staff_mode(
+        callback,
+        state,
+        StaffDirectForm.waiting_card_requisites,
+        "card_req",
+        target_user_id,
+        tid=None,
+        part_num=part_num,
+    )
 
 
 @router.callback_query(F.data.startswith("tkt_reply_"))
 async def cb_ticket_reply(callback: CallbackQuery, state: FSMContext):
     if not is_staff(callback.from_user.id):
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
-    ticket = TICKETS.get(int(callback.data.split("_")[-1]))
-    if not ticket or ticket.get("status") == "Закрыто":
-        await _fast_answer_cb(callback, "Недоступно", show_alert=True)
+    try:
+        tid = int(callback.data.split("_")[-1])
+    except ValueError:
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
         return
-    await _enter_staff_mode(callback, state, StaffDirectForm.waiting_reply, "reply", ticket["user_id"], tid=int(callback.data.split("_")[-1]))
+    ticket = TICKETS.get(tid)
+    if not ticket:
+        await _fast_answer_cb(callback, "Обращение не найдено", show_alert=True)
+        return
+    if ticket.get("status") == "🔒 Закрыто":
+        await _fast_answer_cb(callback, "🔒 Обращение уже закрыто", show_alert=True)
+        return
+    await _enter_staff_mode(callback, state, StaffDirectForm.waiting_reply, "reply", ticket["user_id"], tid=tid)
 
 
 @router.callback_query(F.data.startswith("tkt_bill_"))
 async def cb_ticket_bill(callback: CallbackQuery, state: FSMContext):
     if not is_staff(callback.from_user.id):
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
-    tid = int(callback.data.split("_")[-1])
+    try:
+        tid = int(callback.data.split("_")[-1])
+    except ValueError:
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
+        return
     ticket = TICKETS.get(tid)
-    if ticket:
-        await _enter_staff_mode(callback, state, StaffDirectForm.waiting_bill, "bill", ticket["user_id"], tid=tid)
+    if not ticket:
+        await _fast_answer_cb(callback, "Обращение не найдено", show_alert=True)
+        return
+    await _enter_staff_mode(callback, state, StaffDirectForm.waiting_bill, "bill", ticket["user_id"], tid=tid)
 
 
 @router.callback_query(F.data.startswith("tkt_replybill_"))
 async def cb_ticket_reply_and_bill(callback: CallbackQuery, state: FSMContext):
     if not is_staff(callback.from_user.id):
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
-    tid = int(callback.data.split("_")[-1])
+    try:
+        tid = int(callback.data.split("_")[-1])
+    except ValueError:
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
+        return
     ticket = TICKETS.get(tid)
-    if ticket:
-        await _enter_staff_mode(callback, state, StaffDirectForm.waiting_reply_and_bill, "replybill", ticket["user_id"], tid=tid)
+    if not ticket:
+        await _fast_answer_cb(callback, "Обращение не найдено", show_alert=True)
+        return
+    await _enter_staff_mode(callback, state, StaffDirectForm.waiting_reply_and_bill, "replybill", ticket["user_id"], tid=tid)
 
 
 @router.callback_query(F.data.startswith("tkt_work_"))
 async def cb_ticket_set_work(callback: CallbackQuery):
     if not is_staff(callback.from_user.id):
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
-    ticket = TICKETS.get(int(callback.data.split("_")[-1]))
-    if ticket:
-        await _set_order_status_and_notify(callback.bot, ticket["user_id"], "В работе")
-        await _fast_answer_cb(callback, "Статус: В работе", show_alert=True)
+    try:
+        tid = int(callback.data.split("_")[-1])
+    except ValueError:
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
+        return
+    ticket = TICKETS.get(tid)
+    if not ticket:
+        await _fast_answer_cb(callback, "Обращение не найдено", show_alert=True)
+        return
+    target_user_id = ticket["user_id"]
+    if target_user_id in BANNED_USERS:
+        await _fast_answer_cb(callback, "Пользователь заблокирован", show_alert=True)
+        return
+    await _set_order_status_and_notify(callback.bot, target_user_id, "⚙️ В работе")
+    await _fast_answer_cb(callback, "⚙️ Статус обновлен: В работе", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("tkt_done_"))
 async def cb_ticket_set_done(callback: CallbackQuery):
     if not is_staff(callback.from_user.id):
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
-    ticket = TICKETS.get(int(callback.data.split("_")[-1]))
-    if ticket:
-        await _set_order_status_and_notify(callback.bot, ticket["user_id"], "Выполнен")
-        await _fast_answer_cb(callback, "Статус: Выполнен", show_alert=True)
+    try:
+        tid = int(callback.data.split("_")[-1])
+    except ValueError:
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
+        return
+    ticket = TICKETS.get(tid)
+    if not ticket:
+        await _fast_answer_cb(callback, "Обращение не найдено", show_alert=True)
+        return
+    target_user_id = ticket["user_id"]
+    if target_user_id in BANNED_USERS:
+        await _fast_answer_cb(callback, "Пользователь заблокирован", show_alert=True)
+        return
+    await _set_order_status_and_notify(callback.bot, target_user_id, "✅ Выполнен")
+    await _fast_answer_cb(callback, "✅ Статус обновлен: Выполнен", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("order_msg_"))
 async def cb_order_message_client(callback: CallbackQuery, state: FSMContext):
-    if is_staff(callback.from_user.id):
-        await _enter_staff_mode(callback, state, StaffDirectForm.waiting_reply, "reply", int(callback.data.split("_")[-1]))
+    if not is_staff(callback.from_user.id):
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
+        return
+    try:
+        target_user_id = int(callback.data.split("_")[-1])
+    except ValueError:
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
+        return
+    await _enter_staff_mode(callback, state, StaffDirectForm.waiting_reply, "reply", target_user_id, tid=None)
 
 
 @router.callback_query(F.data.startswith("order_bill_"))
 async def cb_order_bill_client(callback: CallbackQuery, state: FSMContext):
-    if is_staff(callback.from_user.id):
-        await _enter_staff_mode(callback, state, StaffDirectForm.waiting_bill, "bill", int(callback.data.split("_")[-1]))
+    if not is_staff(callback.from_user.id):
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
+        return
+    try:
+        target_user_id = int(callback.data.split("_")[-1])
+    except ValueError:
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
+        return
+    await _enter_staff_mode(callback, state, StaffDirectForm.waiting_bill, "bill", target_user_id, tid=None)
 
 
 @router.callback_query(F.data.startswith("order_replybill_"))
 async def cb_order_reply_and_bill_client(callback: CallbackQuery, state: FSMContext):
-    if is_staff(callback.from_user.id):
-        await _enter_staff_mode(callback, state, StaffDirectForm.waiting_reply_and_bill, "replybill", int(callback.data.split("_")[-1]))
+    if not is_staff(callback.from_user.id):
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
+        return
+    try:
+        target_user_id = int(callback.data.split("_")[-1])
+    except ValueError:
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
+        return
+    await _enter_staff_mode(callback, state, StaffDirectForm.waiting_reply_and_bill, "replybill", target_user_id, tid=None)
 
 
 @router.callback_query(F.data.startswith("order_work_"))
 async def cb_order_set_in_work(callback: CallbackQuery):
     if not is_staff(callback.from_user.id):
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
+
     parts = callback.data.split("_")
-    uid = int(parts[2])
-    order_idx = int(parts[3]) if len(parts) > 3 else None
-    await _set_order_status_and_notify(callback.bot, uid, "В работе", order_idx=order_idx)
     try:
-        await callback.message.edit_reply_markup(reply_markup=_build_paid_order_keyboard(uid, order_index=order_idx, in_work=True, is_done=False))
+        target_user_id = int(parts[2])
+        order_idx = int(parts[3]) if len(parts) > 3 else None
+    except (IndexError, ValueError):
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
+        return
+
+    if target_user_id in BANNED_USERS:
+        await _fast_answer_cb(callback, "Пользователь заблокирован", show_alert=True)
+        return
+
+    await _set_order_status_and_notify(callback.bot, target_user_id, "⚙️ В работе", order_idx=order_idx)
+
+    try:
+        await callback.message.edit_reply_markup(
+            reply_markup=_build_paid_order_keyboard(
+                target_user_id, order_index=order_idx, in_work=True, is_done=False
+            )
+        )
     except Exception:
         pass
-    await _fast_answer_cb(callback, "В работе", show_alert=True)
+
+    await _fast_answer_cb(callback, "⚙️ Статус заказа обновлен: В работе", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("order_done_"))
 async def cb_order_set_done(callback: CallbackQuery):
     if not is_staff(callback.from_user.id):
+        await _fast_answer_cb(callback, "⛔ Недостаточно прав", show_alert=True)
         return
+
     parts = callback.data.split("_")
-    uid = int(parts[2])
-    order_idx = int(parts[3]) if len(parts) > 3 else None
-    await _set_order_status_and_notify(callback.bot, uid, "Выполнен", order_idx=order_idx)
     try:
-        await callback.message.edit_reply_markup(reply_markup=_build_paid_order_keyboard(uid, order_index=order_idx, in_work=False, is_done=True))
+        target_user_id = int(parts[2])
+        order_idx = int(parts[3]) if len(parts) > 3 else None
+    except (IndexError, ValueError):
+        await _fast_answer_cb(callback, "Ошибка", show_alert=True)
+        return
+
+    if target_user_id in BANNED_USERS:
+        await _fast_answer_cb(callback, "Пользователь заблокирован", show_alert=True)
+        return
+
+    await _set_order_status_and_notify(callback.bot, target_user_id, "✅ Выполнен", order_idx=order_idx)
+
+    try:
+        await callback.message.edit_reply_markup(
+            reply_markup=_build_paid_order_keyboard(
+                target_user_id, order_index=order_idx, in_work=False, is_done=True
+            )
+        )
     except Exception:
         pass
-    await _fast_answer_cb(callback, "Выполнен", show_alert=True)
+
+    await _fast_answer_cb(callback, "✅ Статус заказа обновлен: Выполнен", show_alert=True)
 
 
 @router.message(StaffDirectForm.waiting_card_requisites, F.text)
@@ -2496,13 +3640,23 @@ async def process_staff_card_requisites(message: Message, state: FSMContext):
     if is_manager(message.from_user.id) and not is_admin(message.from_user.id):
         forbidden = find_forbidden_requisites_for_manager(raw_text, allow_card_requisites=True)
         if forbidden:
-            await message.reply(f"Запрещено: обнаружен {forbidden}.")
+            await message.reply(
+                f"🚫 Отправка запрещена: обнаружен {forbidden}."
+            )
             return
 
     data = await state.get_data()
-    uid = int(data["reply_target_user_id"])
+    target_user_id = data.get("reply_target_user_id")
     part_num = data.get("card_part_num")
     await state.clear()
+
+    if not target_user_id:
+        await message.reply("❌ Не найден ID клиента.")
+        return
+    uid = int(target_user_id)
+    if uid in BANNED_USERS:
+        await message.reply("❌ Пользователь заблокирован.")
+        return
 
     cp = CARD_PAYMENTS.setdefault(
         uid,
@@ -2518,33 +3672,70 @@ async def process_staff_card_requisites(message: Message, state: FSMContext):
             "paid_parts": [],
         },
     )
-    chunks = cp.get("chunks_usd") or [float(cp.get("total_usd") or 100)]
-    active_part = max(1, min(len(chunks), int(part_num or cp.get("current_part") or 1)))
-    country = cp.get("country") or USER_LAST_COUNTRY.get(uid, "Россия")
-    parsed_req = _parse_card_requisites_input(raw_text, uid, chunks[active_part - 1], country)
 
+    chunks = cp.get("chunks_usd") or [float(cp.get("total_usd") or 100)]
+    active_part = int(part_num or cp.get("current_part") or 1)
+    active_part = max(1, min(len(chunks), active_part))
+    chunk_usd = chunks[active_part - 1]
+    country = cp.get("country") or USER_LAST_COUNTRY.get(uid, "Россия")
+
+    parsed_req = _parse_card_requisites_input(raw_text, uid, chunk_usd, country)
     cp["current_part"] = active_part
     cp["part_status"] = "waiting_payment"
     cp["current_requisites"] = parsed_req
 
-    split_line = f"\nЧасть <b>{active_part} из {len(chunks)}</b> (лимит 900$)\n" if cp.get("is_split") and len(chunks) > 1 else "\n"
+    split_block = ""
+    if cp.get("is_split") and len(chunks) > 1:
+        split_block = (
+            f"\n🔀 <b>Дробление платежа: часть {active_part} из {len(chunks)}</b> "
+            f"(лимит части — до 900$)\n"
+        )
+
     client_msg = (
         f"{PAYMENT_STAGE_HEADERS['card']}\n\n"
-        f"<b>Реквизиты для оплаты</b>{split_line}"
-        f"• Сумма: <b>{parsed_req['amount']}</b>\n"
-        f"• Банк: <b>{parsed_req['bank']}</b>\n"
-        f"• Реквизиты: <code>{parsed_req['requisites']}</code>\n\n"
-        f"Перевод нужно совершить в течение 10 минут, затем прикрепите чек."
+        "💳 <b>Реквизиты для оплаты картой получены!</b>\n"
+        f"{split_block}\n"
+        f"• <b>Сумма:</b> {parsed_req['amount']}\n"
+        f"• <b>Банк:</b> {parsed_req['bank']}\n"
+        f"• <b>Реквизиты:</b> <code>{parsed_req['requisites']}</code>\n\n"
+        "⏱ <b>Перевод нужно сделать в течение 10 минут.</b>\n"
+        "После оплаты нажмите кнопку ниже и прикрепите квитанцию (скриншот или файл)."
     )
-    kb = InlineKeyboardMarkup(
+
+    client_kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="▸ Прикрепить чек", callback_data="ask_for_receipt", style="danger")],
-            [InlineKeyboardButton(text="← Назад", callback_data="go_to_payment", style="primary")],
+            [
+                InlineKeyboardButton(
+                    text="📎 Прикрепить чек",
+                    callback_data="ask_for_receipt",
+                    style="danger",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Назад",
+                    callback_data="go_to_payment",
+                    style="primary",
+                )
+            ],
         ]
     )
-    await message.bot.send_message(chat_id=uid, text=client_msg, reply_markup=kb, parse_mode="HTML")
-    _arm_dialog_timer(message.bot, uid, staff_id=message.from_user.id)
-    await message.reply(f"Реквизиты (часть {active_part}/{len(chunks)}) отправлены <code>{uid}</code>.", parse_mode="HTML")
+
+    try:
+        await message.bot.send_message(chat_id=uid, text="✅")
+        await message.bot.send_message(
+            chat_id=uid,
+            text=client_msg,
+            reply_markup=client_kb,
+            parse_mode="HTML",
+        )
+        _arm_dialog_timer(message.bot, uid, staff_id=message.from_user.id)
+        await message.reply(
+            f"✅ Реквизиты (часть {active_part}/{len(chunks)}) отправлены клиенту <code>{uid}</code>.",
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        await message.reply(f"❌ Не удалось отправить реквизиты клиенту: {e}")
 
 
 @router.message(StaffDirectForm.waiting_reply, F.text)
@@ -2555,13 +3746,44 @@ async def process_staff_direct_reply(message: Message, state: FSMContext):
     if is_manager(message.from_user.id) and not is_admin(message.from_user.id):
         forbidden = find_forbidden_requisites_for_manager(text_to_send)
         if forbidden:
-            await message.reply(f"Запрещено: обнаружен {forbidden}.")
+            await message.reply(
+                f"🚫 Отправка запрещена: обнаружен {forbidden}. Менеджеру нельзя передавать ссылки и адреса криптокошельков."
+            )
             return
+
     data = await state.get_data()
-    uid = int(data["reply_target_user_id"])
+    target_user_id = data.get("reply_target_user_id")
+    tid = data.get("reply_ticket_id")
     await state.clear()
-    ok, err = await _deliver_send_message_to_client(message.bot, uid, text_to_send, staff_id=message.from_user.id)
-    await message.reply("Ответ отправлен." if ok else f"Ошибка: {err}")
+
+    if not target_user_id:
+        await message.reply("❌ Не найден ID клиента для ответа.")
+        return
+    if int(target_user_id) in BANNED_USERS:
+        await message.reply("❌ Пользователь заблокирован.")
+        return
+
+    ticket = TICKETS.get(tid) if tid else None
+    kind = ticket.get("kind") if ticket else ""
+    prefix = (
+        "💬 <b>Ответ от менеджера по вашему заказу:</b>"
+        if kind in ("special_order", "payment_help", "card_invoice")
+        else "💬 <b>Ответ от службы поддержки:</b>"
+    )
+    ok, err_text = await _deliver_send_message_to_client(
+        message.bot,
+        target_user_id=int(target_user_id),
+        text_to_send=text_to_send,
+        prefix=prefix,
+        staff_id=message.from_user.id,
+    )
+    if ok:
+        await message.reply(
+            f"✅ Ответ отправлен клиенту <code>{target_user_id}</code>.",
+            parse_mode="HTML",
+        )
+    else:
+        await message.reply(f"❌ Не удалось отправить ответ: {err_text}")
 
 
 @router.message(StaffDirectForm.waiting_bill, F.text)
@@ -2572,16 +3794,35 @@ async def process_staff_direct_bill(message: Message, state: FSMContext):
     if is_manager(message.from_user.id) and not is_admin(message.from_user.id):
         forbidden = find_forbidden_requisites_for_manager(raw_input)
         if forbidden:
-            await message.reply(f"Запрещено: обнаружен {forbidden}.")
+            await message.reply(
+                f"🚫 Отправка запрещена: обнаружен {forbidden}. Менеджеру нельзя передавать ссылки и адреса криптокошельков."
+            )
             return
+
     service_name, parsed = _parse_bill_input(raw_input, default_service="Особый заказ")
     if service_name is None:
         await message.reply(parsed, parse_mode="HTML")
         return
+
     data = await state.get_data()
-    uid = int(data["reply_target_user_id"])
+    target_user_id = data.get("reply_target_user_id")
     await state.clear()
-    _, reply_text = await _issue_bill_to_client(message.bot, message.from_user.id, state, uid, service_name, parsed)
+
+    if not target_user_id:
+        await message.reply("❌ Не найден ID клиента для выставления счета.")
+        return
+    if int(target_user_id) in BANNED_USERS:
+        await message.reply("❌ Пользователь заблокирован.")
+        return
+
+    _, reply_text = await _issue_bill_to_client(
+        bot=message.bot,
+        caller_id=message.from_user.id,
+        caller_state=state,
+        target_user_id=int(target_user_id),
+        service_name=service_name,
+        amount_usd=parsed,
+    )
     await message.reply(reply_text, parse_mode="HTML")
 
 
@@ -2591,56 +3832,174 @@ async def process_staff_direct_reply_and_bill(message: Message, state: FSMContex
         return
     raw_input = message.text.strip()
     if "|" not in raw_input:
-        await message.reply("Формат: <code>Текст | услуга сумма$</code>", parse_mode="HTML")
+        await message.reply(
+            "❌ Используйте формат: <code>Текст сообщения | услуга сумма$</code>\n"
+            "Пример: <code>Расчет готов, можно оплачивать. | особый заказ 220$</code>",
+            parse_mode="HTML",
+        )
         return
+
     msg_part, bill_part = [p.strip() for p in raw_input.split("|", 1)]
+    if not msg_part:
+        await message.reply("❌ Укажите текст сообщения перед символом <code>|</code>.", parse_mode="HTML")
+        return
+
+    if is_manager(message.from_user.id) and not is_admin(message.from_user.id):
+        forbidden = find_forbidden_requisites_for_manager(raw_input)
+        if forbidden:
+            await message.reply(
+                f"🚫 Отправка запрещена: обнаружен {forbidden}. Менеджеру нельзя передавать ссылки и адреса криптокошельков."
+            )
+            return
+
     service_name, parsed = _parse_bill_input(bill_part, default_service="Особый заказ")
     if service_name is None:
         await message.reply(parsed, parse_mode="HTML")
         return
+
     data = await state.get_data()
-    uid = int(data["reply_target_user_id"])
+    target_user_id = data.get("reply_target_user_id")
     await state.clear()
-    ok_msg, err_msg = await _deliver_send_message_to_client(message.bot, uid, msg_part, staff_id=message.from_user.id)
-    if not ok_msg:
-        await message.reply(f"Ошибка: {err_msg}")
+
+    if not target_user_id:
+        await message.reply("❌ Не найден ID клиента.")
         return
-    _, bill_reply = await _issue_bill_to_client(message.bot, message.from_user.id, state, uid, service_name, parsed)
-    await message.reply(f"Отправлено.\n{bill_reply}", parse_mode="HTML")
+    if int(target_user_id) in BANNED_USERS:
+        await message.reply("❌ Пользователь заблокирован.")
+        return
+
+    ok_msg, err_msg = await _deliver_send_message_to_client(
+        message.bot,
+        target_user_id=int(target_user_id),
+        text_to_send=msg_part,
+        prefix="💬 <b>Сообщение от менеджера:</b>",
+        staff_id=message.from_user.id,
+    )
+    if not ok_msg:
+        await message.reply(f"❌ Не удалось отправить сообщение: {err_msg}")
+        return
+
+    _, bill_reply = await _issue_bill_to_client(
+        bot=message.bot,
+        caller_id=message.from_user.id,
+        caller_state=state,
+        target_user_id=int(target_user_id),
+        service_name=service_name,
+        amount_usd=parsed,
+    )
+    await message.reply(
+        f"✅ Сообщение и счет отправлены клиенту <code>{target_user_id}</code>.\n{bill_reply}",
+        parse_mode="HTML",
+    )
 
 
 @router.message(F.reply_to_message)
 async def admin_reply_handler(message: Message, state: FSMContext):
     if not is_staff(message.from_user.id):
         return
+
+    current_staff_state = await state.get_state()
+    if current_staff_state in (
+        StaffDirectForm.waiting_reply.state,
+        StaffDirectForm.waiting_bill.state,
+        StaffDirectForm.waiting_reply_and_bill.state,
+        StaffDirectForm.waiting_card_requisites.state,
+    ):
+        await state.clear()
+
     reply_msg = message.reply_to_message
     text_source = (reply_msg.text or "") + "\n" + (reply_msg.caption or "")
-    match = re.search(r"ID:\s*<code>(\d+)</code>|<code>(\d+)</code>", text_source) or re.search(r"\b(\d{6,})\b", text_source)
+
+    match = re.search(r"ID:\s*<code>(\d+)</code>|<code>(\d+)</code>", text_source)
     if not match:
-        return
-    target_user_id = int(match.group(1) or match.group(2))
-    if target_user_id in BANNED_USERS:
-        return
-    txt = (message.text or "").strip()
-    if is_manager(message.from_user.id) and not is_admin(message.from_user.id):
-        forbidden = find_forbidden_requisites_for_manager(txt)
-        if forbidden:
-            await message.reply(f"Запрещено: обнаружен {forbidden}.")
+        match = re.search(r"(?:ID:|\b)(\d{6,})", text_source)
+
+    if match:
+        target_user_id = int(
+            match.group(1)
+            if match.lastindex == 1
+            else (match.group(1) or match.group(2))
+        )
+        if target_user_id in BANNED_USERS:
+            await message.reply("❌ Пользователь заблокирован.")
             return
-    ok, err = await _deliver_send_message_to_client(message.bot, target_user_id, txt, staff_id=message.from_user.id)
-    await message.reply("Ответ доставлен." if ok else f"Ошибка: {err}")
+        if is_manager(message.from_user.id) and not is_admin(message.from_user.id):
+            forbidden = find_forbidden_requisites_for_manager(message.text or "")
+            if forbidden:
+                await message.reply(
+                    f"🚫 Отправка запрещена: обнаружен {forbidden}. Менеджеру нельзя передавать ссылки и адреса криптокошельков."
+                )
+                return
+
+        text_lower = text_source.lower()
+        is_special = "особый заказ" in text_lower or "заказ" in text_lower
+        prefix = (
+            "💬 <b>Ответ от менеджера по вашему заказу:</b>"
+            if is_special
+            else "💬 <b>Ответ от службы поддержки:</b>"
+        )
+
+        ok, err_text = await _deliver_send_message_to_client(
+            message.bot,
+            target_user_id=target_user_id,
+            text_to_send=(message.text or "").strip(),
+            prefix=prefix,
+            staff_id=message.from_user.id,
+        )
+        if ok:
+            await message.reply("✅ Ответ успешно отправлен клиенту.")
+        else:
+            await message.reply(f"❌ Не удалось отправить сообщение клиенту: {err_text}")
 
 
-# --- CryptoBot API ---
+@router.message(Command("clear_cache"))
+async def cmd_clear_cache(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    BANNER_CACHE.clear()
+    init_banners_map()
+    await message.reply("✅ Кеш баннеров и путей успешно очищен.")
+
+
+@router.message(Command("list"))
+async def cmd_list_details(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+
+    users_count = len([u for u in KNOWN_USERS if u not in BANNED_USERS])
+    paid_orders_count = sum(
+        len(_get_client_paid_orders(uid))
+        for uid in set(USER_ORDERS.keys()) | set(KNOWN_USERS.keys())
+        if uid not in BANNED_USERS
+    )
+    banned_count = len(BANNED_USERS)
+
+    text = (
+        "📊 <b>Статистика бота</b>\n\n"
+        f"• Пользователей в боте: <b>{users_count}</b>\n"
+        f"• Оплаченных заказов: <b>{paid_orders_count}</b>\n"
+        f"• Забаненных пользователей: <b>{banned_count}</b>"
+    )
+    await message.reply(text, parse_mode="HTML")
+
+
+# === CRYPTOBOT ИНТЕГРАЦИЯ ===
 async def create_cryptobot_invoice(amount_usd: float, description: str):
     if not CRYPTO_BOT_TOKEN:
         return "", None
     url = "https://pay.crypt.bot/api/createInvoice"
     headers = {"Crypto-Pay-API-Token": CRYPTO_BOT_TOKEN}
-    payload = {"asset": "USDT", "amount": str(_format_num(amount_usd)), "description": description, "payload": "order_payment"}
+    payload = {
+        "asset": "USDT",
+        "amount": str(_format_num(amount_usd)),
+        "description": description,
+        "payload": "order_payment",
+    }
     try:
         session = await get_http_session()
-        async with session.post(url, json=payload, headers=headers) as resp:
+        async with session.post(
+            url, json=payload, headers=headers, timeout=ClientTimeout(total=2.5, connect=1.0)
+        ) as resp:
             if resp.status == 200:
                 data = await resp.json()
                 if data.get("ok"):
@@ -2656,22 +4015,25 @@ async def check_cryptobot_invoice_status(invoice_id: int) -> bool:
         return True
     url = "https://pay.crypt.bot/api/getInvoices"
     headers = {"Crypto-Pay-API-Token": CRYPTO_BOT_TOKEN}
+    params = {"invoice_ids": str(invoice_id)}
     try:
         session = await get_http_session()
-        async with session.get(url, params={"invoice_ids": str(invoice_id)}, headers=headers) as resp:
+        async with session.get(
+            url, params=params, headers=headers, timeout=ClientTimeout(total=2.5, connect=1.0)
+        ) as resp:
             if resp.status == 200:
                 data = await resp.json()
-                items = (data.get("result") or {}).get("items") or []
-                if items:
-                    return items[0].get("status") == "paid"
+                if data.get("ok"):
+                    items = data.get("result", {}).get("items", [])
+                    if items:
+                        return items[0].get("status") == "paid"
     except Exception as e:
         logger.error(f"Ошибка проверки инвойса: {e}")
     return False
 
 
-# --- Фоновые задачи ---
+# === ФОНОВЫЕ ЗАДАЧИ ===
 async def scheduled_broadcast(bot: Bot):
-    months_ru = ["", "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
     while True:
         await asyncio.sleep(3600)
         now = datetime.datetime.now()
@@ -2681,58 +4043,153 @@ async def scheduled_broadcast(bot: Bot):
                 continue
             ref_time = USER_LAST_BROADCAST.get(user_id, last_seen_time)
             if ref_time is None or (now - ref_time).total_seconds() >= 48 * 3600:
+                if user_id in BANNED_USERS:
+                    continue
                 try:
-                    target_date = datetime.date.today() + datetime.timedelta(days=3)
+                    today = datetime.date.today()
+                    target_date = today + datetime.timedelta(days=3)
+                    months_ru = [
+                        "",
+                        "января",
+                        "февраля",
+                        "марта",
+                        "апреля",
+                        "мая",
+                        "июня",
+                        "июля",
+                        "августа",
+                        "сентября",
+                        "октября",
+                        "ноября",
+                        "декабря",
+                    ]
                     text = (
-                        f"<b>Персональное предложение · -20%</b>\n"
-                        f"Действует до <b>{target_date.day} {months_ru[target_date.month]}</b>."
+                        "✨ <b>Специальное предложение</b>\n\n"
+                        "Действует персональная скидка <b>-20%</b> до"
+                        f" <b>{target_date.day} {months_ru[target_date.month]}</b>.\n\n"
+                        "Ждем вас в боте 👇"
                     )
-                    kb = InlineKeyboardMarkup(
+                    keyboard = InlineKeyboardMarkup(
                         inline_keyboard=[
-                            [InlineKeyboardButton(text="▸ Оформить", callback_data="start_order", style="danger")],
-                            [InlineKeyboardButton(text="← Меню", callback_data="back_home", style="primary")],
+                            [
+                                InlineKeyboardButton(
+                                    text="✨ Оформить заказ",
+                                    callback_data="start_order",
+                                    style="danger",
+                                )
+                            ],
+                            [
+                                InlineKeyboardButton(
+                                    text="🏠 На главную",
+                                    callback_data="back_home",
+                                    style="primary",
+                                )
+                            ],
                         ]
                     )
+
                     if "special_offer.jpg" in BANNER_CACHE:
-                        await bot.send_photo(chat_id=user_id, photo=BANNER_CACHE["special_offer.jpg"], caption=text, reply_markup=kb, parse_mode="HTML")
+                        photo = BANNER_CACHE["special_offer.jpg"]
+                        await bot.send_photo(
+                            chat_id=user_id,
+                            photo=photo,
+                            caption=text,
+                            reply_markup=keyboard,
+                            parse_mode="HTML",
+                        )
                     elif banner_path:
-                        sent = await bot.send_photo(chat_id=user_id, photo=FSInputFile(banner_path), caption=text, reply_markup=kb, parse_mode="HTML")
+                        photo = FSInputFile(banner_path)
+                        sent = await bot.send_photo(
+                            chat_id=user_id,
+                            photo=photo,
+                            caption=text,
+                            reply_markup=keyboard,
+                            parse_mode="HTML",
+                        )
                         if sent.photo:
                             BANNER_CACHE["special_offer.jpg"] = sent.photo[-1].file_id
                     else:
-                        await bot.send_message(chat_id=user_id, text=text, reply_markup=kb, parse_mode="HTML")
+                        await bot.send_message(
+                            chat_id=user_id,
+                            text=text,
+                            reply_markup=keyboard,
+                            parse_mode="HTML",
+                        )
+
                     USER_LAST_BROADCAST[user_id] = now
                     queue_db(("last_broadcast", user_id, now))
                 except Exception as e:
                     logger.error(f"Ошибка рассылки: {e}")
 
 
-async def delayed_abandoned_cart_reminder(bot: Bot, user_id: int, remind_at: datetime.datetime):
+async def delayed_abandoned_cart_reminder(
+    bot: Bot, user_id: int, remind_at: datetime.datetime
+):
     try:
         delay = max(0.0, (remind_at - datetime.datetime.now()).total_seconds())
         if delay > 0:
             await asyncio.sleep(delay)
+
         ABANDONED_CHECKOUTS.pop(user_id, None)
         ABANDONED_DEADLINES.pop(user_id, None)
         queue_db(("abandoned_delete", user_id))
-        if user_id in BANNED_USERS or not _has_active_unpaid_item(user_id):
+
+        if user_id in BANNED_USERS:
             return
-        text = "<b>Оплата не завершена</b>\nВернитесь к заказу, чтобы зафиксировать условия."
-        kb = InlineKeyboardMarkup(
+        if not _has_active_unpaid_item(user_id):
+            return
+
+        reminder_text = (
+            "👋 <b>Завершите оформление заказа!</b>\n\nВы остановились на"
+            " этапе оплаты. Возвращайтесь к заказу 👇"
+        )
+        keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="▸ Вернуться к оплате", callback_data="abandoned_back_to_payment", style="danger")],
-                [InlineKeyboardButton(text="◈ Поддержка", callback_data="contact_admin", style="danger")],
+                [
+                    InlineKeyboardButton(
+                        text="🛒 Вернуться к заказу",
+                        callback_data="abandoned_back_to_payment",
+                        style="danger",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="💬 Поддержка",
+                        callback_data="contact_admin",
+                        style="danger",
+                    )
+                ],
             ]
         )
+
         banner_path = get_banner_path("abandoned_cart.jpg")
         if "abandoned_cart.jpg" in BANNER_CACHE:
-            await bot.send_photo(chat_id=user_id, photo=BANNER_CACHE["abandoned_cart.jpg"], caption=text, reply_markup=kb, parse_mode="HTML")
+            photo = BANNER_CACHE["abandoned_cart.jpg"]
+            await bot.send_photo(
+                chat_id=user_id,
+                photo=photo,
+                caption=reminder_text,
+                reply_markup=keyboard,
+                parse_mode="HTML",
+            )
         elif banner_path:
-            sent = await bot.send_photo(chat_id=user_id, photo=FSInputFile(banner_path), caption=text, reply_markup=kb, parse_mode="HTML")
+            photo = FSInputFile(banner_path)
+            sent = await bot.send_photo(
+                chat_id=user_id,
+                photo=photo,
+                caption=reminder_text,
+                reply_markup=keyboard,
+                parse_mode="HTML",
+            )
             if sent.photo:
                 BANNER_CACHE["abandoned_cart.jpg"] = sent.photo[-1].file_id
         else:
-            await bot.send_message(chat_id=user_id, text=text, reply_markup=kb, parse_mode="HTML")
+            await bot.send_message(
+                chat_id=user_id,
+                text=reminder_text,
+                reply_markup=keyboard,
+                parse_mode="HTML",
+            )
     except asyncio.CancelledError:
         pass
 
@@ -2755,7 +4212,12 @@ async def warmup_banners(bot: Bot):
         if cache_key in BANNER_CACHE or not os.path.exists(path):
             continue
         try:
-            sent = await bot.send_photo(chat_id=recipient, photo=FSInputFile(path), caption=f"Кэш: <code>{cache_key}</code>", parse_mode="HTML")
+            sent = await bot.send_photo(
+                chat_id=recipient,
+                photo=FSInputFile(path),
+                caption=f"⚡️ Кэш баннера <code>{cache_key}</code>",
+                parse_mode="HTML",
+            )
             if sent.photo:
                 BANNER_CACHE[cache_key] = sent.photo[-1].file_id
             try:
@@ -2766,7 +4228,7 @@ async def warmup_banners(bot: Bot):
             break
 
 
-# --- Пользовательские команды и сценарии ---
+# === ОБРАБОТЧИКИ КОМАНД ===
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     await _full_reset_user_session(message.from_user.id, state, message.from_user.username)
@@ -2776,6 +4238,10 @@ async def cmd_start(message: Message, state: FSMContext):
 @router.message(Command("restart"))
 async def cmd_restart(message: Message, state: FSMContext):
     await _full_reset_user_session(message.from_user.id, state, message.from_user.username)
+    try:
+        await message.reply("🔄 Бот перезапущен, состояние очищено.")
+    except Exception:
+        pass
     await show_main_menu(message, state)
 
 
@@ -2784,60 +4250,121 @@ async def cmd_order(message: Message, state: FSMContext):
     await _show_catalog_step(message, state, record_history=True)
 
 
-async def _render_my_orders(event: Message | CallbackQuery, state: FSMContext):
-    user_id = event.from_user.id
-    _touch_user_activity(user_id, event.from_user.username)
-    orders = _get_client_paid_orders(user_id)
-    if not orders:
-        text = f"{icon('orders', '▪')} <b>Мои заказы</b>\n\nОформленных заказов пока нет."
-    else:
-        text = f"{icon('orders', '▪')} <b>Мои заказы</b>\n\n"
-        for idx, o in enumerate(orders, 1):
-            price_str = f"{_format_num(o['total_price'])}$" if float(o["total_price"]) > 0 else "Индивидуально"
-            text += f"<b>#{idx} · {o['service_name']}</b>\nСумма: <b>{price_str}</b> · Статус: <b>{o['status']}</b>\n\n"
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Меню", callback_data="back_home", style="primary")]])
-    await render_step(event, state, "my_orders.jpg", text, kb)
-
-
-async def _render_reputation(event: Message | CallbackQuery, state: FSMContext):
-    _touch_user_activity(event.from_user.id, event.from_user.username)
-    completed, in_progress, new_requests = get_reputation_stats()
-    text = (
-        f"{icon('shield', '◆')} <b>Гарантия и статистика</b>\n\n"
-        f"• Выполнено задач: <b>{completed:,}</b>\n"
-        f"• В работе: <b>{in_progress}</b>\n"
-        f"• Заявок за сутки: <b>{new_requests}</b>"
-    )
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Меню", callback_data="back_home", style="primary")]])
-    await render_step(event, state, "reputation.jpg", text, kb)
-
-
 @router.message(Command("my_orders"))
 async def cmd_my_orders_msg(message: Message, state: FSMContext):
-    await _render_my_orders(message, state)
+    user_id = message.from_user.id
+    _touch_user_activity(user_id, message.from_user.username)
+    orders = _get_client_paid_orders(user_id)
+    if not orders:
+        text = (
+            "📋 <b>Мои заказы</b>\n\nУ вас пока нет оплаченных или оформленных"
+            " заказов."
+        )
+    else:
+        text = "📋 <b>История ваших заказов:</b>\n\n"
+        for idx, ord_data in enumerate(orders, 1):
+            price_str = (
+                f"{_format_num(ord_data['total_price'])}$"
+                if float(ord_data["total_price"]) > 0
+                else "Индивидуально"
+            )
+            text += (
+                f"<b>Заказ #{idx}</b>\n• Услуга: {ord_data['service_name']}\n• Сумма:"
+                f" {price_str}\n• Статус: {ord_data['status']}\n\n"
+            )
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="⬅️ Назад", callback_data="back_home", style="primary"
+            )
+        ]]
+    )
+    await render_step(message, state, "my_orders.jpg", text, keyboard)
 
 
 @router.message(Command("reputation"))
 async def cmd_reputation_msg(message: Message, state: FSMContext):
-    await _render_reputation(message, state)
+    _touch_user_activity(message.from_user.id, message.from_user.username)
+    completed, in_progress, new_requests = get_reputation_stats()
+    text = (
+        "🛡️ <b>Гарантия сервиса</b>\n\n"
+        f"• Успешно выполнено задач: <b>{completed:,}</b>\n"
+        f"• В активной работе: <b>{in_progress}</b>\n"
+        f"• Новых заявок сегодня: <b>{new_requests}</b>\n\n"
+        "<i>Конфиденциальность и безопасность гарантированы.</i>"
+    )
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="⬅️ Назад", callback_data="back_home", style="primary"
+            )
+        ]]
+    )
+    await render_step(message, state, "reputation.jpg", text, keyboard)
 
 
 @router.callback_query(F.data == "back_home")
 async def back_home(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
-    _clear_locked_amount(callback.from_user.id)
-    _cancel_abandoned_reminder(callback.from_user.id)
+    user_id = callback.from_user.id
+    _clear_locked_amount(user_id)
+    _cancel_abandoned_reminder(user_id)
     await show_main_menu(callback, state)
 
 
 @router.callback_query(F.data == "reputation")
 async def show_reputation(callback: CallbackQuery, state: FSMContext):
-    await _render_reputation(callback, state)
+    await _fast_answer_cb(callback)
+    _touch_user_activity(callback.from_user.id, callback.from_user.username)
+    completed, in_progress, new_requests = get_reputation_stats()
+    text = (
+        "🛡️ <b>Гарантия сервиса</b>\n\n"
+        f"• Успешно выполнено задач: <b>{completed:,}</b>\n"
+        f"• В активной работе: <b>{in_progress}</b>\n"
+        f"• Новых заявок сегодня: <b>{new_requests}</b>\n\n"
+        "<i>Конфиденциальность и безопасность гарантированы.</i>"
+    )
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="⬅️ Назад", callback_data="back_home", style="primary"
+            )
+        ]]
+    )
+    await render_step(callback, state, "reputation.jpg", text, keyboard)
 
 
 @router.callback_query(F.data == "my_orders")
 async def show_my_orders(callback: CallbackQuery, state: FSMContext):
-    await _render_my_orders(callback, state)
+    await _fast_answer_cb(callback)
+    user_id = callback.from_user.id
+    _touch_user_activity(user_id, callback.from_user.username)
+    orders = _get_client_paid_orders(user_id)
+    if not orders:
+        text = (
+            "📋 <b>Мои заказы</b>\n\nУ вас пока нет оплаченных или оформленных"
+            " заказов."
+        )
+    else:
+        text = "📋 <b>История ваших заказов:</b>\n\n"
+        for idx, ord_data in enumerate(orders, 1):
+            price_str = (
+                f"{_format_num(ord_data['total_price'])}$"
+                if float(ord_data["total_price"]) > 0
+                else "Индивидуально"
+            )
+            text += (
+                f"<b>Заказ #{idx}</b>\n• Услуга: {ord_data['service_name']}\n• Сумма:"
+                f" {price_str}\n• Статус: {ord_data['status']}\n\n"
+            )
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="⬅️ Назад", callback_data="back_home", style="primary"
+            )
+        ]]
+    )
+    await render_step(callback, state, "my_orders.jpg", text, keyboard)
 
 
 @router.callback_query(F.data == "contact_admin")
@@ -2845,9 +4372,18 @@ async def contact_admin_info(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
     _touch_user_activity(callback.from_user.id, callback.from_user.username)
     await state.set_state(SupportForm.reason)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✕ Отмена", callback_data="back_home", style="danger")]])
-    text = f"{icon('support', '◈')} <b>Поддержка</b>\n\nОпишите вопрос или ситуацию:"
-    await render_step(callback, state, "support.jpg", text, kb)
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="⬅️ Отмена", callback_data="back_home", style="danger"
+            )
+        ]]
+    )
+    text = (
+        "💬 <b>Служба поддержки</b>\n\n"
+        "Опишите вашу ситуацию или задайте вопрос (оплата, статус заказа и т.д.):"
+    )
+    await render_step(callback, state, "support.jpg", text, keyboard)
 
 
 @router.message(SupportForm.reason, F.text)
@@ -2857,57 +4393,121 @@ async def process_support_reason(message: Message, state: FSMContext):
     reason_text = message.text.strip()
     await state.update_data(reason=reason_text)
     data = await state.get_data()
-    _record_problem_user(user_id=user_id, kind="support", step_label="Поддержка", query_text=reason_text, data=data)
+    _record_problem_user(
+        user_id=user_id,
+        kind="support",
+        step_label="Обращение в поддержку",
+        query_text=reason_text,
+        data=data,
+    )
     await state.set_state(SupportForm.photo)
-    kb = InlineKeyboardMarkup(
+    keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="▸ Пропустить", callback_data="skip_support_photo", style="primary")],
-            [InlineKeyboardButton(text="✕ Отмена", callback_data="back_home", style="danger")],
+            [
+                InlineKeyboardButton(
+                    text="⏩ Пропустить",
+                    callback_data="skip_support_photo",
+                    style="primary",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Отмена", callback_data="back_home", style="danger"
+                )
+            ],
         ]
     )
-    await render_step(message, state, "support.jpg", "Прикрепите фото при необходимости или нажмите «Пропустить».", kb)
-
-
-async def _finalize_support_ticket(event: Message | CallbackQuery, state: FSMContext, photo_id: str | None = None):
-    data = await state.get_data()
-    user = event.from_user
-    _touch_user_activity(user.id, user.username)
-    _record_problem_user(user_id=user.id, kind="support", step_label="Поддержка", query_text=data.get("reason") or "", data=data)
-    user_info = f"@{user.username}" if user.username else "без @username"
-    await _send_staff_ticket_menu(
-        bot=event.bot,
-        user_id=user.id,
-        kind="support",
-        header_title="<b>Обращение в поддержку</b>",
-        body_text=f"• Клиент: {user_info} (<code>{user.id}</code>)\n• Вопрос: {data.get('reason')}",
-        extra_data=data,
-        photo_id=photo_id,
-    )
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Меню", callback_data="back_home", style="danger")]])
-    await render_step(event, state, "main.jpg", "Запрос отправлен. Менеджер ответит в ближайшее время.", kb)
-    await state.clear()
+    text = "📸 Отправьте фото при необходимости или нажмите пропустить:"
+    await render_step(message, state, "support.jpg", text, keyboard)
 
 
 @router.message(SupportForm.photo, F.photo)
 async def process_support_photo(message: Message, state: FSMContext):
-    await _finalize_support_ticket(message, state, photo_id=message.photo[-1].file_id)
+    photo_id = message.photo[-1].file_id
+    data = await state.get_data()
+    user = message.from_user
+    _touch_user_activity(user.id, user.username)
+    _record_problem_user(
+        user_id=user.id,
+        kind="support",
+        step_label="Обращение в поддержку",
+        query_text=data.get("reason") or "",
+        data=data,
+    )
+    user_info = f"@{user.username}" if user.username else "без @username"
+    body_text = (
+        f"• От кого: {user_info} (ID: <code>{user.id}</code>)\n"
+        f"• Вопрос: {data.get('reason')}"
+    )
+    await _send_staff_ticket_menu(
+        bot=message.bot,
+        user_id=user.id,
+        kind="support",
+        header_title="📩 <b>Новое обращение в поддержку</b>",
+        body_text=body_text,
+        extra_data=data,
+        photo_id=photo_id,
+    )
+    text = "✅ Обращение отправлено! Специалист скоро свяжется с вами."
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="🏠 На главную", callback_data="back_home", style="danger"
+            )
+        ]]
+    )
+    await render_step(message, state, "main.jpg", text, keyboard)
+    await state.clear()
 
 
 @router.callback_query(SupportForm.photo, F.data == "skip_support_photo")
 async def skip_support_photo(callback: CallbackQuery, state: FSMContext):
-    await _finalize_support_ticket(callback, state, photo_id=None)
+    await _fast_answer_cb(callback)
+    data = await state.get_data()
+    user = callback.from_user
+    _touch_user_activity(user.id, user.username)
+    _record_problem_user(
+        user_id=user.id,
+        kind="support",
+        step_label="Обращение в поддержку",
+        query_text=data.get("reason") or "",
+        data=data,
+    )
+    user_info = f"@{user.username}" if user.username else "без @username"
+    body_text = (
+        f"• От кого: {user_info} (ID: <code>{user.id}</code>)\n"
+        f"• Вопрос: {data.get('reason')}"
+    )
+    await _send_staff_ticket_menu(
+        bot=callback.bot,
+        user_id=user.id,
+        kind="support",
+        header_title="📩 <b>Новое обращение в поддержку</b>",
+        body_text=body_text,
+        extra_data=data,
+    )
+    text = "✅ Обращение отправлено! Специалист скоро свяжется с вами."
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="🏠 На главную", callback_data="back_home", style="danger"
+            )
+        ]]
+    )
+    await render_step(callback, state, "main.jpg", text, keyboard)
+    await state.clear()
 
 
-# --- Сборка заказа ---
+# === КАТАЛОГ И ОФОРМЛЕНИЕ ЗАКАЗА ===
 @router.callback_query(F.data == "start_order")
 async def process_start_order(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
-    uid = callback.from_user.id
-    _clear_locked_amount(uid)
-    _clear_user_bill(uid)
-    CARD_PAYMENTS.pop(uid, None)
-    _cancel_abandoned_reminder(uid)
-    await _restore_order_draft_if_needed(uid, state)
+    user_id = callback.from_user.id
+    _clear_locked_amount(user_id)
+    _clear_user_bill(user_id)
+    CARD_PAYMENTS.pop(user_id, None)
+    _cancel_abandoned_reminder(user_id)
+    await _restore_order_draft_if_needed(user_id, state)
     await state.update_data(nav_history=["service"])
     await _show_catalog_step(callback, state, record_history=False)
 
@@ -2919,22 +4519,110 @@ async def process_service(callback: CallbackQuery, state: FSMContext):
     price = int(parts[-1])
     service_name = " ".join(parts[1:-1]).replace("_", " ")
 
-    uid = callback.from_user.id
-    _clear_locked_amount(uid)
-    _clear_user_bill(uid)
-    _clear_back_after_service_flags(uid)
-    _track_user_step(uid, "catalog", callback.from_user.username, service_name=service_name)
-    await state.update_data(service_name=service_name, service_price=price, urgency_price=0, total_price=price, nav_history=["service"])
-    await _save_order_draft(uid, state)
+    _clear_locked_amount(callback.from_user.id)
+    _clear_user_bill(callback.from_user.id)
+    _clear_back_after_service_flags(callback.from_user.id)
+    _track_user_step(
+        callback.from_user.id,
+        "catalog",
+        callback.from_user.username,
+        service_name=service_name,
+    )
+    await state.update_data(
+        service_name=service_name,
+        service_price=price,
+        urgency_price=0,
+        total_price=price,
+        nav_history=["service"],
+    )
+    await _save_order_draft(callback.from_user.id, state)
 
     if service_name == "Выбить долг":
-        _record_problem_user(uid, "debt_return", STEP_LABELS["debt_info"], service_name, {"service_name": service_name, "service_price": price})
+        _record_problem_user(
+            user_id=callback.from_user.id,
+            kind="debt_return",
+            step_label=STEP_LABELS["debt_info"],
+            query_text=service_name,
+            data={"service_name": service_name, "service_price": price},
+        )
         await _show_debt_info_step(callback, state, record_history=True)
     elif service_name == "Особый заказ":
-        _record_problem_user(uid, "special_order", STEP_LABELS["special_task"], service_name, {"service_name": service_name, "service_price": price})
+        _record_problem_user(
+            user_id=callback.from_user.id,
+            kind="special_order",
+            step_label=STEP_LABELS["special_task"],
+            query_text=service_name,
+            data={"service_name": service_name, "service_price": price},
+        )
         await _show_special_task_step(callback, state, record_history=True)
     else:
         await show_country_selection(callback, state, service_name, price, record_history=True)
+
+
+async def show_country_selection(
+    event: Message | CallbackQuery,
+    state: FSMContext,
+    service_name: str,
+    price: int,
+    record_history: bool = True,
+):
+    _track_user_step(
+        event.from_user.id,
+        "country",
+        event.from_user.username,
+        service_name=service_name,
+    )
+    await state.set_state(OrderForm.country)
+    if record_history:
+        await _push_nav_step(state, "country")
+    await _save_order_draft(event.from_user.id, state)
+    countries = [
+        ("🇷🇺 Россия", "country_Russia"),
+        ("🇺🇦 Украина", "country_Ukraine"),
+        ("🇰🇿 Казахстан", "country_Kazakhstan"),
+        ("🇧🇾 Беларусь", "country_Belarus"),
+        ("🇺🇿 Узбекистан", "country_Uzbekistan"),
+        ("🇰🇬 Кыргызстан", "country_Kyrgyzstan"),
+        ("🇦🇲 Армения", "country_Armenia"),
+        ("🇦🇿 Азербайджан", "country_Azerbaijan"),
+        ("🇲🇩 Молдова", "country_Moldova"),
+        ("🇬🇪 Грузия", "country_Georgia"),
+    ]
+    kb_rows = []
+    for i in range(0, len(countries), 2):
+        row = [
+            InlineKeyboardButton(
+                text=countries[i][0], callback_data=countries[i][1], style="primary"
+            )
+        ]
+        if i + 1 < len(countries):
+            row.append(
+                InlineKeyboardButton(
+                    text=countries[i + 1][0],
+                    callback_data=countries[i + 1][1],
+                    style="danger",
+                )
+            )
+        kb_rows.append(row)
+    kb_rows.append([
+        InlineKeyboardButton(
+            text="⬅️ Назад", callback_data="order_back_step", style="primary"
+        )
+    ])
+
+    price_str = f"{price}$" if price > 0 else "Расчет менеджера"
+    text = (
+        f"{ORDER_STEP_BADGES['country']}\n\n"
+        f"🎯 Выбрано: <b>{service_name}</b> ({price_str})\n\n🌍 <b>Страна"
+        " вашей цели</b>\n\nВыберите страну из списка:"
+    )
+    await render_step(
+        event,
+        state,
+        "country.jpg",
+        text,
+        InlineKeyboardMarkup(inline_keyboard=kb_rows),
+    )
 
 
 @router.message(OrderForm.debt_info, F.text)
@@ -2942,6 +4630,14 @@ async def process_debt_info(message: Message, state: FSMContext):
     _track_user_step(message.from_user.id, "debt_info", message.from_user.username)
     await state.update_data(debt_info=message.text.strip())
     await _save_order_draft(message.from_user.id, state)
+    data = await state.get_data()
+    _record_problem_user(
+        user_id=message.from_user.id,
+        kind="debt_return",
+        step_label=STEP_LABELS["debt_wallet"],
+        query_text=data.get("debt_info") or "",
+        data=data,
+    )
     await _show_debt_wallet_step(message, state, record_history=True)
 
 
@@ -2951,7 +4647,16 @@ async def process_debt_wallet(message: Message, state: FSMContext):
     await state.update_data(debt_wallet=message.text.strip())
     await _save_order_draft(message.from_user.id, state)
     data = await state.get_data()
-    await show_country_selection(message, state, data.get("service_name"), data.get("service_price"), record_history=True)
+    _record_problem_user(
+        user_id=message.from_user.id,
+        kind="debt_return",
+        step_label=STEP_LABELS["country"],
+        query_text=data.get("debt_info") or "",
+        data=data,
+    )
+    await show_country_selection(
+        message, state, data.get("service_name"), data.get("service_price"), record_history=True
+    )
 
 
 @router.message(OrderForm.special_task, F.text)
@@ -2960,7 +4665,16 @@ async def process_special_task(message: Message, state: FSMContext):
     await state.update_data(special_task=message.text.strip())
     await _save_order_draft(message.from_user.id, state)
     data = await state.get_data()
-    await show_country_selection(message, state, data.get("service_name"), data.get("service_price"), record_history=True)
+    _record_problem_user(
+        user_id=message.from_user.id,
+        kind="special_order",
+        step_label=STEP_LABELS["country"],
+        query_text=data.get("special_task") or "",
+        data=data,
+    )
+    await show_country_selection(
+        message, state, data.get("service_name"), data.get("service_price"), record_history=True
+    )
 
 
 @router.callback_query(OrderForm.country, F.data.startswith("country_"))
@@ -2982,8 +4696,29 @@ async def process_country(callback: CallbackQuery, state: FSMContext):
     selected = names.get(c_code, c_code)
     USER_LAST_COUNTRY[callback.from_user.id] = selected
     queue_db(("last_country", callback.from_user.id, selected))
-    await state.update_data(country=selected, curr_code="USD", curr_symbol="$")
+    await state.update_data(
+        country=selected,
+        curr_code="USD",
+        curr_symbol="$",
+    )
     await _save_order_draft(callback.from_user.id, state)
+    data = await state.get_data()
+    if (data.get("service_name") or "").lower() == "особый заказ":
+        _record_problem_user(
+            user_id=callback.from_user.id,
+            kind="special_order",
+            step_label=STEP_LABELS["target_location"],
+            query_text=data.get("special_task") or "",
+            data=data,
+        )
+    elif data.get("service_name") == "Выбить долг":
+        _record_problem_user(
+            user_id=callback.from_user.id,
+            kind="debt_return",
+            step_label=STEP_LABELS["target_location"],
+            query_text=data.get("debt_info") or "",
+            data=data,
+        )
     await _show_target_location_step(callback, state, record_history=True)
 
 
@@ -2992,31 +4727,69 @@ async def process_target_location(message: Message, state: FSMContext):
     _track_user_step(message.from_user.id, "target_location", message.from_user.username)
     await state.update_data(target_location=message.text.strip())
     await _save_order_draft(message.from_user.id, state)
+    data = await state.get_data()
+    if (data.get("service_name") or "").lower() == "особый заказ":
+        _record_problem_user(
+            user_id=message.from_user.id,
+            kind="special_order",
+            step_label=STEP_LABELS["target_data"],
+            query_text=data.get("special_task") or "",
+            data=data,
+        )
+    elif data.get("service_name") == "Выбить долг":
+        _record_problem_user(
+            user_id=message.from_user.id,
+            kind="debt_return",
+            step_label=STEP_LABELS["target_data"],
+            query_text=data.get("debt_info") or "",
+            data=data,
+        )
     await _show_target_data_step(message, state, record_history=True)
 
 
 @router.message(OrderForm.target_data, F.text)
 async def process_target_data(message: Message, state: FSMContext):
     _track_user_step(message.from_user.id, "target_data", message.from_user.username)
-    existing = await state.get_data()
-    await state.update_data(target_data=message.text.strip(), photos=existing.get("photos") or [])
+    existing_data = await state.get_data()
+    existing_photos = existing_data.get("photos") or []
+    await state.update_data(target_data=message.text.strip(), photos=existing_photos)
     await _save_order_draft(message.from_user.id, state)
+    data = await state.get_data()
+    if (data.get("service_name") or "").lower() == "особый заказ":
+        _record_problem_user(
+            user_id=message.from_user.id,
+            kind="special_order",
+            step_label=STEP_LABELS["photos"],
+            query_text=data.get("special_task") or "",
+            data=data,
+        )
+    elif data.get("service_name") == "Выбить долг":
+        _record_problem_user(
+            user_id=message.from_user.id,
+            kind="debt_return",
+            step_label=STEP_LABELS["photos"],
+            query_text=data.get("debt_info") or "",
+            data=data,
+        )
     await _show_photos_step(message, state, record_history=True)
 
 
 @router.message(OrderForm.photos, F.photo)
 async def process_photo(message: Message, state: FSMContext):
     _track_user_step(message.from_user.id, "photos", message.from_user.username)
+
     data = await state.get_data()
     photos = list(data.get("photos", []))
     if len(photos) >= 3:
-        await message.answer("Максимум 3 фото.")
+        await message.answer("⚠️ Добавлено максимальное количество фото (3 шт.).")
         return
-    pid = message.photo[-1].file_id
-    if pid not in photos:
-        photos.append(pid)
+
+    photo_id = message.photo[-1].file_id
+    if photo_id not in photos:
+        photos.append(photo_id)
         await state.update_data(photos=photos)
         await _save_order_draft(message.from_user.id, state)
+
     await _show_photos_step(message, state, record_history=False)
 
 
@@ -3031,14 +4804,23 @@ async def process_urgency(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
     parts = callback.data.split("_")
     urg_price = int(parts[2])
-    urg_map = {"fast": "2–3 часа", "tomorrow": "Завтра", "standard": "2–5 дней"}
-    urgency = urg_map.get(parts[1], "2–5 дней")
+    urg_map = {
+        "fast": "⚡ За 2-3 часа",
+        "tomorrow": "🕐 Завтра",
+        "standard": "📅 2-5 дней",
+    }
+    urgency = urg_map.get(parts[1], "📅 2-5 дней")
     data = await state.get_data()
     base_price = float(data.get("service_price") or 0)
     new_total = _normalize_price_value(base_price + urg_price) if base_price > 0 else 0
     await state.update_data(urgency=urgency, urgency_price=urg_price, total_price=new_total)
     if float(new_total or 0) > 0:
-        _lock_user_amount(callback.from_user.id, new_total, service_name=data.get("service_name"), country=data.get("country"))
+        _lock_user_amount(
+            callback.from_user.id,
+            new_total,
+            service_name=data.get("service_name"),
+            country=data.get("country"),
+        )
     await _save_order_draft(callback.from_user.id, state)
     await _show_summary_step(callback, state, record_history=True)
 
@@ -3047,23 +4829,39 @@ async def process_urgency(callback: CallbackQuery, state: FSMContext):
 async def process_special_order_submit(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
     user = callback.from_user
-    uid = user.id
-    data = await _restore_order_draft_if_needed(uid, state)
+    user_id = user.id
+    data = await _restore_order_draft_if_needed(user_id, state)
     service_name = data.get("service_name") or "Особый заказ"
 
-    _cancel_abandoned_reminder(uid)
-    _clear_back_after_service_flags(uid)
-    _clear_order_draft(uid)
-    _clear_user_bill(uid)
-    _clear_locked_amount(uid)
-    _track_user_step(uid, "paid", user.username, service_name=service_name)
-    _record_problem_user(uid, "special_order", STEP_LABELS["paid"], data.get("special_task") or service_name, data)
+    _cancel_abandoned_reminder(user_id)
+    _clear_back_after_service_flags(user_id)
+    _clear_order_draft(user_id)
+    USER_BILLS.pop(user_id, None)
+    queue_db(("bill_delete", user_id))
+    _clear_locked_amount(user_id)
+    _track_user_step(user_id, "paid", user.username, service_name=service_name)
+    _record_problem_user(
+        user_id=user_id,
+        kind="special_order",
+        step_label=STEP_LABELS["paid"],
+        query_text=data.get("special_task") or service_name,
+        data=data,
+    )
 
-    order_idx = len(USER_ORDERS.get(uid) or [])
+    order_idx = len(USER_ORDERS.get(user_id) or [])
+
     user_tag = f"@{user.username}" if user.username else "без @username"
-    extra_info = _build_order_details_text(data, data.get("country") or "", service_name, 0)
+    extra_info = f"\n• Задача: {data.get('special_task', 'Не указано')}"
+    if data.get("country"):
+        extra_info += f"\n• Страна: {data.get('country')}"
+    if data.get("target_location"):
+        extra_info += f"\n• Локация: {data.get('target_location')}"
+    if data.get("target_data"):
+        extra_info += f"\n• Данные цели: {data.get('target_data')}"
+    if data.get("urgency"):
+        extra_info += f"\n• Срочность: {data.get('urgency')}"
     target_photos = data.get("photos") or []
-    order_kb = _build_paid_order_keyboard(uid, order_index=order_idx, in_work=False)
+    order_kb = _build_paid_order_keyboard(user.id, order_index=order_idx, in_work=False)
 
     for staff_id in get_staff_recipients():
         try:
@@ -3071,87 +4869,130 @@ async def process_special_order_submit(callback: CallbackQuery, state: FSMContex
                 await callback.bot.send_photo(
                     chat_id=staff_id,
                     photo=target_photos[0],
-                    caption=f"<b>Особый заказ</b> · {user_tag} (<code>{uid}</code>){extra_info}",
+                    caption=(
+                        f"🎯 <b>Заявка на расчет стоимости (Особый заказ) от {user_tag} (ID:"
+                        f" <code>{user.id}</code>)</b>{extra_info}"
+                    ),
                     reply_markup=order_kb,
                     parse_mode="HTML",
                 )
                 for p_id in target_photos[1:]:
-                    await callback.bot.send_photo(chat_id=staff_id, photo=p_id, caption=f"Фото · <code>{uid}</code>", parse_mode="HTML")
+                    await callback.bot.send_photo(
+                        chat_id=staff_id,
+                        photo=p_id,
+                        caption=(
+                            f"📸 Доп. фото цели по особому заказу от {user_tag} (ID:"
+                            f" <code>{user.id}</code>)"
+                        ),
+                        parse_mode="HTML",
+                    )
             else:
                 await callback.bot.send_message(
                     chat_id=staff_id,
-                    text=f"<b>Особый заказ</b> · {user_tag} (<code>{uid}</code>){extra_info}",
+                    text=(
+                        f"🎯 <b>Заявка на расчет стоимости (Особый заказ) от {user_tag} (ID:"
+                        f" <code>{user.id}</code>)</b>{extra_info}"
+                    ),
                     reply_markup=order_kb,
                     parse_mode="HTML",
                 )
         except Exception:
             pass
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Меню", callback_data="back_home", style="danger")]])
-    await render_step(callback, state, "main.jpg", "Заявка передана менеджеру. Ожидайте расчёт.", kb)
+    text = (
+        "✅ <b>Заявка отправлена менеджеру!</b>\n\nОн свяжется с вами в течение 25 минут"
+        " для расчета стоимости."
+    )
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="🏠 На главную", callback_data="back_home", style="danger"
+            )
+        ]]
+    )
+    await render_step(callback, state, "main.jpg", text, keyboard)
     await state.clear()
 
 
 @router.callback_query(F.data == "go_to_payment")
 async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
-    uid = callback.from_user.id
-    await _restore_order_draft_if_needed(uid, state)
+    user_id = callback.from_user.id
+    await _restore_order_draft_if_needed(user_id, state)
     await state.set_state(OrderForm.payment)
     await _push_nav_step(state, "payment")
-    await _save_order_draft(uid, state)
-    _track_user_step(uid, "payment", callback.from_user.username)
-    _, country, _, _, total_price, service_name = await get_payment_context(uid, state)
+    await _save_order_draft(user_id, state)
+    _track_user_step(user_id, "payment", callback.from_user.username)
+    _, country, _, _, total_price, service_name = (
+        await get_payment_context(user_id, state)
+    )
 
-    if service_name.strip().lower() == "особый заказ" and uid not in USER_BILLS and uid not in USER_LOCKED_AMOUNTS:
+    if service_name.strip().lower() == "особый заказ" and user_id not in USER_BILLS and user_id not in USER_LOCKED_AMOUNTS:
         await process_special_order_submit(callback, state)
         return
 
     if float(total_price) > 0:
-        _lock_user_amount(uid, total_price, service_name=service_name, country=country)
+        _lock_user_amount(user_id, total_price, service_name=service_name, country=country)
 
     remind_at = datetime.datetime.now() + datetime.timedelta(minutes=20)
-    queue_db(("abandoned_set", uid, remind_at))
-    _schedule_abandoned_reminder(callback.bot, uid, remind_at)
+    queue_db(("abandoned_set", user_id, remind_at))
+    _schedule_abandoned_reminder(callback.bot, user_id, remind_at)
+
+    sum_line = f"💵 <b>Сумма к оплате: {_format_num(total_price)}$</b>"
 
     payment_text = (
-        f"<b>К оплате: {_format_num(total_price)}$</b>\n"
-        f"Услуга: <b>{service_name}</b>\n\n"
-        f"Выберите способ оплаты:"
+        "⏳ <b>Оплата заказа</b>\n\n"
+        f"{sum_line}\n\n"
+        "Выберите способ оплаты ниже 👇"
     )
+    keyboard = build_payment_keyboard(back_callback="order_back_step")
+
     await _stage_handler(
         callback,
         state,
         stage_key="method",
         text=payment_text,
-        reply_markup=build_payment_keyboard(back_callback="order_back_step"),
+        reply_markup=keyboard,
         banner_name="payment.jpg",
         service_name=service_name,
     )
 
 
-# --- Оплата картой ---
+# === ОПЛАТА КАРТОЙ + ДРОБЛЕНИЕ ПЛАТЕЖЕЙ ОТ ЛИМИТА 1200$ ===
 @router.callback_query(F.data == "pay_card")
 async def process_pay_card(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
+    loader_msg = None
+    try:
+        loader_msg = await callback.message.answer("⏳")
+    except Exception:
+        pass
+
     user = callback.from_user
-    uid = user.id
-    data, country, _, _, total_price, service_name = await get_payment_context(uid, state)
+    user_id = user.id
+    data, country, _, _, total_price, service_name = await get_payment_context(
+        user_id, state
+    )
     if float(total_price) <= 0:
         total_price = 100
     total_usd = float(total_price)
-    _lock_user_amount(uid, total_usd, service_name=service_name, country=country)
+    _lock_user_amount(user_id, total_usd, service_name=service_name, country=country)
     await state.update_data(payment_method="card", country=country)
-    await _save_order_draft(uid, state)
-    _track_user_step(uid, "payment_method", user.username, service_name=service_name)
+    await _save_order_draft(user_id, state)
+    _track_user_step(user_id, "payment_method", user.username, service_name=service_name)
 
     _, local_str, symbol, curr_code = convert_usd_to_local(total_usd, country)
     is_split = is_split_payment_required(service_name, total_usd)
     chunks_usd = split_card_amount_usd(total_usd) if is_split else [total_usd]
 
-    existing = CARD_PAYMENTS.get(uid)
-    if not existing or float(existing.get("total_usd") or 0) != total_usd or existing.get("country") != country or existing.get("service_name") != service_name:
-        CARD_PAYMENTS[uid] = {
+    existing = CARD_PAYMENTS.get(user_id)
+    if (
+        not existing
+        or float(existing.get("total_usd") or 0) != total_usd
+        or existing.get("country") != country
+        or existing.get("service_name") != service_name
+    ):
+        CARD_PAYMENTS[user_id] = {
             "total_usd": total_usd,
             "service_name": service_name,
             "country": country,
@@ -3163,111 +5004,182 @@ async def process_pay_card(callback: CallbackQuery, state: FSMContext):
             "paid_parts": [],
         }
 
-    cp = CARD_PAYMENTS[uid]
+    cp = CARD_PAYMENTS[user_id]
     active_part = cp.get("current_part", 1)
     first_chunk_usd = chunks_usd[active_part - 1]
     _, first_chunk_local_str, _, _ = convert_usd_to_local(first_chunk_usd, country)
 
-    split_note = ""
+    split_client_note = ""
     if is_split and len(chunks_usd) > 1:
-        parts_list = "\n".join(
-            f"  • Часть {i}: <b>{_format_num(c)}$</b> (~<b>{convert_usd_to_local(c, country)[1]} {symbol}</b>)"
-            for i, c in enumerate(chunks_usd, 1)
+        parts_preview = "\n".join(
+            f"  • Дробление #{i}: <b>{_format_num(c_usd)}$</b> (~<b>{convert_usd_to_local(c_usd, country)[1]} {symbol}</b>)"
+            for i, c_usd in enumerate(chunks_usd, 1)
         )
-        split_note = f"\n\n<b>Дробление (лимит 900$/часть):</b>\n{parts_list}\nОплата идёт по очереди с части <b>#{active_part}</b>."
+        split_client_note = (
+            f"\n\n🔀 <b>Дробление платежа (лимит 900$ за часть):</b>\n"
+            f"{parts_preview}\n"
+            f"Реквизиты будут выдаваться по очереди — сначала для <b>{active_part}-го дробления</b>."
+        )
 
     client_text = (
-        f"{icon('card', '▸')} <b>Оплата картой ({curr_code})</b>\n\n"
-        f"• Сумма: <b>{local_str} {symbol}</b> ({_format_num(total_usd)}$)\n"
-        f"• Страна: <b>{country}</b>\n\n"
-        f"Запрос реквизитов отправлен. Ожидайте 5–10 минут на этом экране.{split_note}"
+        "💳 <b>Оплата картой</b>\n\n"
+        f"• Страна: <b>{country}</b>\n"
+        f"• Сумма к оплате: <b>{local_str} {symbol}</b> ({_format_num(total_usd)}$)\n\n"
+        f"Вы отправили запрос менеджеру на получение реквизитов для оплаты в валюте <b>{curr_code} ({symbol})</b>.\n"
+        f"⏳ <b>Ожидайте на этом шаге 5–10 минут</b> — не выходите с экрана оплаты. "
+        f"Как только менеджер отправит реквизиты, они появятся здесь.{split_client_note}"
     )
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Способы оплаты", callback_data="go_to_payment", style="primary")]])
-    await _stage_handler(callback, state, stage_key="card", text=client_text, reply_markup=kb, banner_name="money.jpg", service_name=service_name)
-    _record_problem_user(uid, "card_invoice", STEP_LABELS["payment_method"], f"Карта ({country}, {local_str} {symbol})", data)
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Назад к выбору оплаты",
+                    callback_data="go_to_payment",
+                    style="primary",
+                )
+            ]
+        ]
+    )
+
+    await _stage_handler(
+        callback,
+        state,
+        stage_key="card",
+        text=client_text,
+        reply_markup=keyboard,
+        banner_name="money.jpg",
+        service_name=service_name,
+    )
+
+    _record_problem_user(
+        user_id=user_id,
+        kind="card_invoice",
+        step_label=STEP_LABELS["payment_method"],
+        query_text=f"Оплата картой ({country}, {local_str} {symbol})",
+        data=data,
+    )
 
     user_tag = f"@{user.username}" if user.username else "без @username"
     curr_info = get_country_currency_info(country)
+    bank_ex = curr_info.get("bank_example", "Тбанк")
+    req_ex = curr_info.get("req_example", "2200 7000 1234 5678")
+
     if is_split and len(chunks_usd) > 1:
-        breakdown = "\n".join(
-            f"  • Часть {i}: <b>{_format_num(c)}$</b> → <b>{convert_usd_to_local(c, country)[1]} {symbol}</b>"
-            for i, c in enumerate(chunks_usd, 1)
+        breakdown_lines = "\n".join(
+            f"  • {i}-е дробление: <b>{_format_num(c_usd)}$</b> → <b>{convert_usd_to_local(c_usd, country)[1]} {symbol}</b>"
+            for i, c_usd in enumerate(chunks_usd, 1)
         )
+        req_chunk_str = f"{first_chunk_local_str} {symbol}"
         staff_body = (
-            f"• Клиент: {user_tag} (<code>{uid}</code>)\n"
-            f"• Страна: <b>{country}</b> · Услуга: <b>{service_name}</b>\n"
-            f"• Итого: <b>{_format_num(total_usd)}$</b> ({local_str} {symbol})\n"
-            f"<b>Части (лимит 900$):</b>\n{breakdown}\n\n"
-            f"<code>Сумма: {first_chunk_local_str} {symbol}\n"
-            f"Банк: {curr_info['bank_example']}\n"
-            f"Реквизиты: {curr_info['req_example']}</code>"
+            f"• Клиент: {user_tag} (ID: <code>{user_id}</code>)\n"
+            f"• Страна: <b>{country}</b> | Услуга: <b>{service_name}</b>\n"
+            f"• Общая сумма: <b>{_format_num(total_usd)}$</b> → <b>{local_str} {symbol}</b>\n"
+            f"🔀 <b>Панель дробления платежа (лимит 1200$):</b>\n{breakdown_lines}\n\n"
+            f"<b>Образец для {active_part}-го дробления ({_format_num(first_chunk_usd)}$):</b>\n"
+            f"<code>Сумма: {req_chunk_str}\n"
+            f"Банк: {bank_ex}\n"
+            f"Реквизиты: {req_ex}</code>"
         )
     else:
         staff_body = (
-            f"• Клиент: {user_tag} (<code>{uid}</code>)\n"
-            f"• Страна: <b>{country}</b> · Услуга: <b>{service_name}</b>\n"
-            f"• Сумма: <b>{_format_num(total_usd)}$</b> ({local_str} {symbol})\n\n"
+            f"• Клиент: {user_tag} (ID: <code>{user_id}</code>)\n"
+            f"• Страна: <b>{country}</b> | Услуга: <b>{service_name}</b>\n"
+            f"• Сумма по курсу: <b>{_format_num(total_usd)}$</b> → <b>{local_str} {symbol}</b>\n\n"
+            f"<b>Образец заполнения реквизитов:</b>\n"
             f"<code>Сумма: {local_str} {symbol}\n"
-            f"Банк: {curr_info['bank_example']}\n"
-            f"Реквизиты: {curr_info['req_example']}</code>"
+            f"Банк: {bank_ex}\n"
+            f"Реквизиты: {req_ex}</code>"
         )
 
     await _send_staff_ticket_menu(
         bot=callback.bot,
-        user_id=uid,
+        user_id=user_id,
         kind="card_invoice",
-        header_title="<b>Запрос реквизитов по карте</b>",
+        header_title="🧾 <b>Новый инвойс на оплату картой</b>",
         body_text=staff_body,
         extra_data=data,
         part_num=active_part if is_split else None,
     )
 
 
-# --- Оплата Telegram Stars ---
+# === ОПЛАТА TELEGRAM STARS ===
 @router.callback_query(F.data == "pay_stars")
 async def process_pay_stars(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
-    uid = callback.from_user.id
-    await _restore_order_draft_if_needed(uid, state)
-    _track_user_step(uid, "payment_method", callback.from_user.username)
+    user_id = callback.from_user.id
+    await _restore_order_draft_if_needed(user_id, state)
+    _track_user_step(user_id, "payment_method", callback.from_user.username)
     await state.update_data(payment_method="stars")
-    await _save_order_draft(uid, state)
+    await _save_order_draft(user_id, state)
 
-    _, country, _, _, total_price, service_name = await get_payment_context(uid, state)
+    _, country, _, _, total_price, service_name = await get_payment_context(
+        user_id, state
+    )
     if float(total_price) <= 0:
         total_price = 100
     total_usd = float(total_price)
-    _lock_user_amount(uid, total_usd, service_name=service_name, country=country)
+    _lock_user_amount(user_id, total_usd, service_name=service_name, country=country)
 
     total_stars = usd_to_stars_for_net_usd(total_usd)
     usd_chunks = split_usd_into_invoices(total_usd)
     invoices_count = len(usd_chunks)
-    split_notice = (
-        f"\n\nСумма превышает лимит одного счёта — сформировано <b>{invoices_count}</b> счёта. Оплатите их по очереди."
-        if invoices_count > 1
-        else ""
+
+    split_notice = ""
+    if invoices_count > 1:
+        split_notice = (
+            "\n\n⚠️ <b>Внимание — дробление платежа (лимит 1500$ за один счёт):</b>\n"
+            f"Сумма заказа превышает 1500$, поэтому в Telegram действует ограничение на максимальный размер одного платежа. "
+            f"Для оплаты всей суммы сформировано <b>{invoices_count} счетов</b> (максимум до 1500$ за один счёт) — "
+            f"пожалуйста, оплатите каждый счёт по очереди."
+        )
+
+    text = (
+        f"💵 <b>Сумма к оплате: {total_stars} ⭐</b>\n\n"
+        f"Оплатите заказ в Telegram Stars по счёту ниже.{split_notice}"
+    )
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="⬅️ Назад", callback_data="go_to_payment", style="primary"
+            )
+        ]]
+    )
+    await _stage_handler(
+        callback,
+        state,
+        stage_key="stars",
+        text=text,
+        reply_markup=keyboard,
+        banner_name="money.jpg",
+        service_name=service_name,
     )
 
-    text = f"{icon('stars', '★')} <b>Telegram Stars</b>\n\nК оплате: <b>{total_stars} ★</b>{split_notice}"
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Назад", callback_data="go_to_payment", style="primary")]])
-    await _stage_handler(callback, state, stage_key="stars", text=text, reply_markup=kb, banner_name="money.jpg", service_name=service_name)
-
+    chat_id = callback.message.chat.id
     for idx, chunk_usd in enumerate(usd_chunks, 1):
         chunk_stars = usd_to_stars_for_net_usd(chunk_usd)
-        suffix = f" ({idx}/{invoices_count})" if invoices_count > 1 else ""
+        part_suffix = f" (часть {idx}/{invoices_count})" if invoices_count > 1 else ""
+        title = f"{service_name}{part_suffix}"[:32]
+        description = (
+            f"Оплата заказа: {service_name} ({_format_num(chunk_usd)}$)"
+            if invoices_count == 1
+            else f"Часть {idx} из {invoices_count} заказа «{service_name}» ({_format_num(chunk_usd)}$)"
+        )[:255]
         try:
             await callback.bot.send_invoice(
-                chat_id=callback.message.chat.id,
-                title=f"{service_name}{suffix}"[:32],
-                description=f"Оплата «{service_name}» ({_format_num(chunk_usd)}$)"[:255],
-                payload=f"stars_order:{uid}:{idx}:{invoices_count}",
+                chat_id=chat_id,
+                title=title,
+                description=description,
+                payload=f"stars_order:{user_id}:{idx}:{invoices_count}",
                 provider_token="",
                 currency="XTR",
-                prices=[LabeledPrice(label=f"{_format_num(chunk_usd)}$", amount=chunk_stars)],
+                prices=[LabeledPrice(label=f"Оплата ({_format_num(chunk_usd)}$)", amount=chunk_stars)],
             )
         except Exception as e:
-            logger.error(f"Ошибка Stars инвойса: {e}")
-            await callback.message.answer("Не удалось выставить счёт в Stars.")
+            logger.error(f"Ошибка отправки Stars инвойса пользователю {user_id}: {e}")
+            await callback.message.answer(
+                "❌ Не удалось выставить счёт в Telegram Stars. Попробуйте позже или выберите другой способ оплаты."
+            )
             return
 
 
@@ -3277,133 +5189,305 @@ async def process_stars_pre_checkout(pre_checkout_query: PreCheckoutQuery):
         await pre_checkout_query.answer(ok=True)
 
 
-async def _record_paid_order(bot: Bot, state: FSMContext, user, data: dict, country: str, total_price, service_desc: str, status_label: str, extra_line: str = ""):
-    uid = user.id
-    _cancel_abandoned_reminder(uid)
-    _clear_back_after_service_flags(uid)
-    _clear_order_draft(uid)
-    CARD_PAYMENTS.pop(uid, None)
-    PROBLEM_USERS.pop(uid, None)
-    _track_user_step(uid, "paid", user.username, service_name=service_desc)
-
-    USER_ORDERS.setdefault(uid, [])
-    order_idx = len(USER_ORDERS[uid])
-    USER_ORDERS[uid].append({"service_name": service_desc, "total_price": total_price, "status": status_label})
-    queue_db(("order_add", uid, service_desc, total_price, status_label))
-    _clear_user_bill(uid)
-    _clear_locked_amount(uid)
-
-    details = _build_order_details_text(data, country, service_desc, total_price) + extra_line
-    user_tag = f"@{user.username}" if user.username else "без @username"
-    staff_text = f"<b>{status_label}</b> · {user_tag} (<code>{uid}</code>){details}"
-    target_photos = data.get("photos") or []
-    order_kb = _build_paid_order_keyboard(uid, order_index=order_idx, in_work=True)
-
-    for staff_id in get_staff_recipients():
-        try:
-            await bot.send_message(chat_id=staff_id, text=staff_text, reply_markup=order_kb, parse_mode="HTML")
-            for p_id in target_photos:
-                await bot.send_photo(chat_id=staff_id, photo=p_id, caption=f"Фото цели · <code>{uid}</code>", parse_mode="HTML")
-        except Exception:
-            pass
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Меню", callback_data="back_home", style="danger")]])
-    if isinstance(state, FSMContext):
-        target_event = bot
-        try:
-            await bot.send_photo(chat_id=uid, photo=BANNER_CACHE["main.jpg"], caption="<b>Оплата подтверждена.</b> Заказ принят в работу.", reply_markup=kb, parse_mode="HTML") if "main.jpg" in BANNER_CACHE else await bot.send_message(chat_id=uid, text="<b>Оплата подтверждена.</b> Заказ принят в работу.", reply_markup=kb, parse_mode="HTML")
-        except Exception:
-            pass
-        await state.clear()
-
-
 @router.message(F.successful_payment)
 async def process_stars_successful_payment(message: Message, state: FSMContext):
     sp = message.successful_payment
     if not sp or sp.currency != "XTR":
         return
-    data, country, _, _, total_price, service_desc = await get_payment_context(message.from_user.id, state)
-    await _record_paid_order(
-        message.bot, state, message.from_user, data, country, total_price, service_desc,
-        "Оплачено (Stars)", f"\n• Stars: {sp.total_amount}",
+
+    user = message.from_user
+    user_id = user.id
+    _cancel_abandoned_reminder(user_id)
+    _clear_back_after_service_flags(user_id)
+    _clear_order_draft(user_id)
+    CARD_PAYMENTS.pop(user_id, None)
+    PROBLEM_USERS.pop(user_id, None)
+
+    data, country, _, _, total_price, service_desc = await get_payment_context(
+        user_id, state
     )
+    _track_user_step(user_id, "paid", user.username, service_name=service_desc)
+
+    if user_id not in USER_ORDERS:
+        USER_ORDERS[user_id] = []
+
+    order_idx = len(USER_ORDERS[user_id])
+    USER_ORDERS[user_id].append({
+        "service_name": service_desc,
+        "total_price": total_price,
+        "status": "✅ Оплачено через Telegram Stars",
+    })
+    queue_db((
+        "order_add",
+        user_id,
+        service_desc,
+        total_price,
+        "✅ Оплачено через Telegram Stars",
+    ))
+    USER_BILLS.pop(user_id, None)
+    queue_db(("bill_delete", user_id))
+    _clear_locked_amount(user_id)
+
+    order_details = _build_order_details_text(
+        data, country, service_desc, total_price
+    )
+    order_details += f"\n• Оплачено звёздами: {sp.total_amount} ⭐"
+    user_tag = f"@{user.username}" if user.username else "без @username"
+    staff_text = (
+        f"⭐ Успешная оплата Telegram Stars от {user_tag} (ID:"
+        f" <code>{user_id}</code>){order_details}"
+    )
+    target_photos = data.get("photos") or []
+    order_kb = _build_paid_order_keyboard(user_id, order_index=order_idx, in_work=False)
+
+    for staff_id in get_staff_recipients():
+        try:
+            await message.bot.send_message(
+                chat_id=staff_id,
+                text=staff_text,
+                reply_markup=order_kb,
+                parse_mode="HTML",
+            )
+            for p_id in target_photos:
+                await message.bot.send_photo(
+                    chat_id=staff_id,
+                    photo=p_id,
+                    caption=(
+                        f"📸 Фото цели по заказу Stars от {user_tag} (ID:"
+                        f" <code>{user.id}</code>)"
+                    ),
+                    parse_mode="HTML",
+                )
+        except Exception:
+            pass
+
+    text = "✅ <b>Оплата подтверждена!</b>\n\nВаша заявка принята в работу."
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="🏠 На главную", callback_data="back_home", style="danger"
+            )
+        ]]
+    )
+    await render_step(message, state, "main.jpg", text, keyboard)
+    await state.clear()
 
 
-# --- Оплата CryptoBot ---
+# === ОПЛАТА CRYPTOBOT ===
 @router.callback_query(F.data == "pay_cryptobot")
 async def process_pay_cryptobot(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
-    uid = callback.from_user.id
-    await _restore_order_draft_if_needed(uid, state)
-    _track_user_step(uid, "payment_method", callback.from_user.username)
+    user_id = callback.from_user.id
+    await _restore_order_draft_if_needed(user_id, state)
+    _track_user_step(user_id, "payment_method", callback.from_user.username)
     await state.update_data(payment_method="cryptobot")
-    await _save_order_draft(uid, state)
-
-    _, country, _, _, total_price, service_name = await get_payment_context(uid, state)
+    await _save_order_draft(user_id, state)
+    _, country, _, _, total_price, service_name = await get_payment_context(
+        user_id, state
+    )
     if float(total_price) <= 0:
         total_price = 100
-    _lock_user_amount(uid, total_price, service_name=service_name, country=country)
+    _lock_user_amount(user_id, total_price, service_name=service_name, country=country)
 
     pay_url, inv_id = await create_cryptobot_invoice(float(total_price), "Оплата услуг")
     if not pay_url:
-        await _fast_answer_cb(callback, "CryptoBot недоступен.", show_alert=True)
+        await _fast_answer_cb(callback, "❌ Сервис недоступен.", show_alert=True)
         return
 
     await state.update_data(invoice_id=inv_id)
-    kb = InlineKeyboardMarkup(
+    keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="💠 Оплатить в CryptoBot", url=pay_url, style="primary")],
-            [InlineKeyboardButton(text="✓ Проверить оплату", callback_data="cryptobot_check_success", style="danger")],
-            [InlineKeyboardButton(text="← Назад", callback_data="go_to_payment", style="primary")],
+            [
+                InlineKeyboardButton(
+                    text="🔗 Оплатить счет", url=pay_url, style="primary"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✅ Проверить оплату",
+                    callback_data="cryptobot_check_success",
+                    style="danger",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Назад", callback_data="go_to_payment", style="primary"
+                )
+            ],
         ]
     )
-    text = f"{icon('cryptobot', '💠')} <b>CryptoBot · USDT</b>\n\nК оплате: <b>{_format_num(total_price)} USDT</b>"
-    await _stage_handler(callback, state, stage_key="cryptobot", text=text, reply_markup=kb, banner_name="money.jpg", service_name=service_name)
+    sum_txt = f"<b>{_format_num(total_price)} USDT</b>"
+
+    text = (
+        f"🤖 CryptoBot\n\n💵 <b>Сумма к оплате: {sum_txt}</b>\n\nПосле оплаты"
+        " нажмите кнопку проверки:"
+    )
+    await _stage_handler(
+        callback,
+        state,
+        stage_key="cryptobot",
+        text=text,
+        reply_markup=keyboard,
+        banner_name="money.jpg",
+        service_name=service_name,
+    )
 
 
 @router.callback_query(F.data == "cryptobot_check_success")
 async def process_cryptobot_check(callback: CallbackQuery, state: FSMContext):
-    data, country, _, _, total_price, service_desc = await get_payment_context(callback.from_user.id, state)
-    if not await check_cryptobot_invoice_status(data.get("invoice_id")):
-        await _fast_answer_cb(callback, "Платёж ещё не поступил.", show_alert=True)
+    data, country, _, _, total_price, service_desc = await get_payment_context(
+        callback.from_user.id, state
+    )
+    inv_id = data.get("invoice_id")
+
+    is_paid = await check_cryptobot_invoice_status(inv_id)
+    if not is_paid:
+        await _fast_answer_cb(callback, "⏳ Платеж еще не поступил. Попробуйте через минуту.", show_alert=True)
         return
+
     await _fast_answer_cb(callback)
-    await _record_paid_order(callback.bot, state, callback.from_user, data, country, total_price, service_desc, "Оплачено (CryptoBot)")
+    user = callback.from_user
+    _cancel_abandoned_reminder(user.id)
+    _clear_back_after_service_flags(user.id)
+    _clear_order_draft(user.id)
+    CARD_PAYMENTS.pop(user.id, None)
+    PROBLEM_USERS.pop(user.id, None)
+    _track_user_step(user.id, "paid", user.username, service_name=service_desc)
+
+    if user.id not in USER_ORDERS:
+        USER_ORDERS[user.id] = []
+
+    order_idx = len(USER_ORDERS[user.id])
+    USER_ORDERS[user.id].append({
+        "service_name": service_desc,
+        "total_price": total_price,
+        "status": "✅ Оплачено через CryptoBot",
+    })
+    queue_db((
+        "order_add",
+        user.id,
+        service_desc,
+        total_price,
+        "✅ Оплачено через CryptoBot",
+    ))
+    USER_BILLS.pop(user.id, None)
+    queue_db(("bill_delete", user.id))
+    _clear_locked_amount(user.id)
+
+    order_details = _build_order_details_text(
+        data, country, service_desc, total_price
+    )
+    user_tag = f"@{user.username}" if user.username else "без @username"
+    staff_text = (
+        f"🤖 Успешная оплата CryptoBot от {user_tag} (ID:"
+        f" <code>{user.id}</code>){order_details}"
+    )
+    target_photos = data.get("photos") or []
+    order_kb = _build_paid_order_keyboard(user.id, order_index=order_idx, in_work=False)
+
+    for staff_id in get_staff_recipients():
+        try:
+            await callback.bot.send_message(
+                chat_id=staff_id,
+                text=staff_text,
+                reply_markup=order_kb,
+                parse_mode="HTML",
+            )
+            for p_id in target_photos:
+                await callback.bot.send_photo(
+                    chat_id=staff_id,
+                    photo=p_id,
+                    caption=(
+                        f"📸 Фото цели по заказу CryptoBot от {user_tag} (ID:"
+                        f" <code>{user.id}</code>)"
+                    ),
+                    parse_mode="HTML",
+                )
+        except Exception:
+            pass
+
+    text = "✅ <b>Оплата подтверждена!</b>\n\nВаша заявка принята в работу."
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="🏠 На главную", callback_data="back_home", style="danger"
+            )
+        ]]
+    )
+    await render_step(callback, state, "main.jpg", text, keyboard)
+    await state.clear()
 
 
-# --- Чек и дробление ---
+# === ПРИЁМ КВИТАНЦИИ (ФОТО ИЛИ ФАЙЛ) И ДРОБЛЕНИЕ ОПЛАТЫ КАРТОЙ ===
 @router.callback_query(F.data == "ask_for_receipt")
 async def ask_for_receipt(callback: CallbackQuery, state: FSMContext):
     await _fast_answer_cb(callback)
-    await _restore_order_draft_if_needed(callback.from_user.id, state)
-    _track_user_step(callback.from_user.id, "receipt", callback.from_user.username)
+    user_id = callback.from_user.id
+    await _restore_order_draft_if_needed(user_id, state)
+    _track_user_step(user_id, "receipt", callback.from_user.username)
     await state.set_state(OrderForm.receipt)
-    await _save_order_draft(callback.from_user.id, state)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Назад", callback_data="go_to_payment", style="primary")]])
-    await render_step(callback, state, "check.jpg", f"{icon('check', '✓')} Отправьте фото или файл чека об оплате.", kb)
+    await _save_order_draft(user_id, state)
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="⬅️ Назад", callback_data="go_to_payment", style="primary"
+            )
+        ]]
+    )
+    text = (
+        "🧾 <b>Прикрепите квитанцию об оплате</b>\n\n"
+        "Отправьте скриншот (фото) или файл квитанции следующим сообщением:"
+    )
+    await render_step(callback, state, "check.jpg", text, keyboard)
 
 
-async def _handle_receipt_submission(message: Message, state: FSMContext, photo_id: str | None = None, document_id: str | None = None):
+async def _handle_receipt_submission(
+    message: Message,
+    state: FSMContext,
+    photo_id: str | None = None,
+    document_id: str | None = None,
+):
     user = message.from_user
-    uid = user.id
-    data, country, _, _, total_price, service_desc = await get_payment_context(uid, state)
+    user_id = user.id
+    data, country, _, _, total_price, service_desc = await get_payment_context(
+        user_id, state
+    )
     user_tag = f"@{user.username}" if user.username else "без @username"
 
-    cp = CARD_PAYMENTS.get(uid)
+    cp = CARD_PAYMENTS.get(user_id)
     if cp and cp.get("is_split") and len(cp.get("chunks_usd") or []) > 1:
         chunks = cp["chunks_usd"]
         active_part = int(cp.get("current_part") or 1)
         paid_parts = list(cp.get("paid_parts") or [])
-        paid_parts.append({"part": active_part, "amount_usd": chunks[active_part - 1], "requisites": cp.get("current_requisites") or {}})
+        paid_parts.append({
+            "part": active_part,
+            "amount_usd": chunks[active_part - 1],
+            "requisites": cp.get("current_requisites") or {},
+        })
         cp["paid_parts"] = paid_parts
 
-        caption = f"<b>Чек · Часть {active_part}/{len(chunks)}</b> · {user_tag} (<code>{uid}</code>) · <b>{_format_num(chunks[active_part - 1])}$</b>"
+        staff_part_caption = (
+            f"🧾 <b>Чек по дроблению #{active_part} из {len(chunks)}</b> от {user_tag} "
+            f"(ID: <code>{user_id}</code>)\n"
+            f"• Услуга: <b>{service_desc}</b> | Страна: <b>{country}</b>\n"
+            f"• Оплаченная часть: <b>{_format_num(chunks[active_part - 1])}$</b>"
+        )
         for staff_id in get_staff_recipients():
             try:
                 if photo_id:
-                    await message.bot.send_photo(chat_id=staff_id, photo=photo_id, caption=caption, parse_mode="HTML")
+                    await message.bot.send_photo(
+                        chat_id=staff_id,
+                        photo=photo_id,
+                        caption=staff_part_caption,
+                        parse_mode="HTML",
+                    )
                 elif document_id:
-                    await message.bot.send_document(chat_id=staff_id, document=document_id, caption=caption, parse_mode="HTML")
+                    await message.bot.send_document(
+                        chat_id=staff_id,
+                        document=document_id,
+                        caption=staff_part_caption,
+                        parse_mode="HTML",
+                    )
             except Exception:
                 pass
 
@@ -3411,33 +5495,135 @@ async def _handle_receipt_submission(message: Message, state: FSMContext, photo_
             next_part = active_part + 1
             cp["current_part"] = next_part
             cp["part_status"] = "waiting_requisites"
-            next_usd = chunks[next_part - 1]
-            _, next_local, symbol, _ = convert_usd_to_local(next_usd, country)
+            next_chunk_usd = chunks[next_part - 1]
+            _, next_local_str, symbol, _ = convert_usd_to_local(next_chunk_usd, country)
             curr_info = get_country_currency_info(country)
+            bank_ex = curr_info.get("bank_example", "Тбанк")
+            req_ex = curr_info.get("req_example", "2200 7000 1234 5678")
+
             await state.set_state(OrderForm.payment)
             await message.answer(
-                f"Чек по части <b>{active_part}</b> принят. Ожидайте реквизиты для части <b>{next_part}/{len(chunks)}</b> (<b>{_format_num(next_usd)}$</b> / ~<b>{next_local} {symbol}</b>).",
+                f"✅ <b>Квитанция по {active_part}-му дроблению принята!</b>\n\n"
+                f"Ожидайте на этом шаге 5–10 минут — менеджер сейчас подготовит реквизиты "
+                f"для <b>{next_part}-го дробления из {len(chunks)}</b> "
+                f"(<b>{_format_num(next_chunk_usd)}$</b> / ~<b>{next_local_str} {symbol}</b>).",
                 parse_mode="HTML",
             )
-            next_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"▪ Реквизиты #{next_part}", callback_data=f"card_req_{uid}_{next_part}", style="danger")]])
+
+            next_req_btn = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text=f"💳 Указать {next_part}-е реквизиты",
+                            callback_data=f"card_req_{user_id}_{next_part}",
+                            style="danger",
+                        )
+                    ]
+                ]
+            )
             for staff_id in get_staff_recipients():
                 try:
                     await message.bot.send_message(
                         chat_id=staff_id,
                         text=(
-                            f"<b>Следующая часть {next_part}/{len(chunks)}</b> · {user_tag} (<code>{uid}</code>)\n"
-                            f"Сумма: <b>{_format_num(next_usd)}$</b> → <b>{next_local} {symbol}</b>\n\n"
-                            f"<code>Сумма: {next_local} {symbol}\nБанк: {curr_info['bank_example']}\nРеквизиты: {curr_info['req_example']}</code>"
+                            f"🔀 <b>Дробление платежа — шаг {next_part} из {len(chunks)}</b>\n"
+                            f"• Клиент: {user_tag} (ID: <code>{user_id}</code>)\n"
+                            f"• Страна: <b>{country}</b>\n"
+                            f"• Следующая часть: <b>{_format_num(next_chunk_usd)}$</b> → <b>{next_local_str} {symbol}</b>\n\n"
+                            f"<b>Образец для {next_part}-х реквизитов:</b>\n"
+                            f"<code>Сумма: {next_local_str} {symbol}\n"
+                            f"Банк: {bank_ex}\n"
+                            f"Реквизиты: {req_ex}</code>"
                         ),
-                        reply_markup=next_kb,
+                        reply_markup=next_req_btn,
                         parse_mode="HTML",
                     )
                 except Exception:
                     pass
             return
 
-    pay_label = "Карта" if data.get("payment_method") == "card" else "Оплата"
-    await _record_paid_order(message.bot, state, user, data, country, total_price, service_desc, f"В работе ({pay_label})")
+    _cancel_abandoned_reminder(user_id)
+    _clear_back_after_service_flags(user_id)
+    _clear_order_draft(user_id)
+    CARD_PAYMENTS.pop(user_id, None)
+    PROBLEM_USERS.pop(user_id, None)
+    _track_user_step(user_id, "paid", user.username, service_name=service_desc)
+
+    if user_id not in USER_ORDERS:
+        USER_ORDERS[user_id] = []
+
+    order_idx = len(USER_ORDERS[user_id])
+    pay_method_label = "Оплата картой" if (data.get("payment_method") == "card") else "Оплата"
+    USER_ORDERS[user_id].append({
+        "service_name": service_desc,
+        "total_price": total_price,
+        "status": f"✅ Оплачено · В работе ({pay_method_label})",
+    })
+    queue_db((
+        "order_add",
+        user_id,
+        service_desc,
+        total_price,
+        f"✅ Оплачено · В работе ({pay_method_label})",
+    ))
+    USER_BILLS.pop(user_id, None)
+    queue_db(("bill_delete", user_id))
+    _clear_locked_amount(user_id)
+
+    order_details = _build_order_details_text(
+        data, country, service_desc, total_price
+    )
+    receipt_caption = (
+        f"🛒 Новый чек ({pay_method_label}) от {user_tag} (ID:"
+        f" <code>{user_id}</code>){order_details}"
+    )
+    target_photos = data.get("photos") or []
+    order_kb = _build_paid_order_keyboard(user_id, order_index=order_idx, in_work=True)
+
+    for staff_id in get_staff_recipients():
+        try:
+            if photo_id:
+                await message.bot.send_photo(
+                    chat_id=staff_id,
+                    photo=photo_id,
+                    caption=receipt_caption,
+                    reply_markup=order_kb,
+                    parse_mode="HTML",
+                )
+            elif document_id:
+                await message.bot.send_document(
+                    chat_id=staff_id,
+                    document=document_id,
+                    caption=receipt_caption,
+                    reply_markup=order_kb,
+                    parse_mode="HTML",
+                )
+            for p_id in target_photos:
+                await message.bot.send_photo(
+                    chat_id=staff_id,
+                    photo=p_id,
+                    caption=(
+                        f"📸 Фото цели по чеку от {user_tag} (ID:"
+                        f" <code>{user.id}</code>)"
+                    ),
+                    parse_mode="HTML",
+                )
+        except Exception:
+            pass
+
+    text = (
+        "✅ <b>Счёт оплачен! Ваш заказ в работе.</b>\n\n"
+        "Квитанция получена, мы приступили к выполнению задачи."
+    )
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="🏠 На главную", callback_data="back_home", style="danger"
+            )
+        ]]
+    )
+    await render_step(message, state, "main.jpg", text, keyboard)
+    await state.clear()
 
 
 @router.message(OrderForm.receipt, F.photo)
@@ -3450,30 +5636,78 @@ async def process_receipt_document(message: Message, state: FSMContext):
     await _handle_receipt_submission(message, state, document_id=message.document.file_id)
 
 
-# --- Fallback хендлеры ---
-FALLBACK_MESSAGES = {
-    OrderForm.debt_info.state: "Введите информацию о долге текстом.",
-    OrderForm.debt_wallet.state: "Введите кошелёк USDT или TON текстом.",
-    OrderForm.special_task.state: "Опишите задачу текстом.",
-    OrderForm.target_location.state: "Укажите локацию цели текстом.",
-    OrderForm.target_data.state: "Укажите данные цели текстом.",
-    OrderForm.photos.state: "Отправьте фото или нажмите кнопку.",
-    OrderForm.receipt.state: "Отправьте фото или файл чека.",
-    SupportForm.reason.state: "Опишите вопрос текстом.",
-    SupportForm.photo.state: "Отправьте фото или нажмите «Пропустить».",
-}
+# === ЗАЩИТНЫЕ (FALLBACK) ХЕНДЛЕРЫ ОТ ЗАВИСАНИЙ И НЕВЕРНОГО ВВОДА ===
+@router.message(OrderForm.debt_info)
+async def fallback_order_debt_info(message: Message):
+    await message.reply(
+        "⚠️ Пожалуйста, отправьте текстовое сообщение с информацией о долге и"
+        " сумме."
+    )
 
 
-@router.message()
-async def fallback_router(message: Message, state: FSMContext):
-    current = await state.get_state()
-    if current in FALLBACK_MESSAGES:
-        await message.reply(FALLBACK_MESSAGES[current])
+@router.message(OrderForm.debt_wallet)
+async def fallback_order_debt_wallet(message: Message):
+    await message.reply(
+        "⚠️ Пожалуйста, отправьте текстовое сообщение с вашим криптокошельком"
+        " USDT или TON."
+    )
 
 
-# --- Веб-сервер и запуск ---
+@router.message(OrderForm.special_task)
+async def fallback_order_special_task(message: Message):
+    await message.reply(
+        "⚠️ Пожалуйста, опишите вашу задачу текстовым сообщением."
+    )
+
+
+@router.message(OrderForm.target_location)
+async def fallback_order_location(message: Message):
+    await message.reply(
+        "⚠️ Пожалуйста, отправьте текстовое сообщение с локацией цели (город,"
+        " адрес, дом или квартиру)."
+    )
+
+
+@router.message(OrderForm.target_data)
+async def fallback_order_data(message: Message):
+    await message.reply(
+        "⚠️ Пожалуйста, отправьте текстовое сообщение с данными цели (ФИО или"
+        " «неизвестно»)."
+    )
+
+
+@router.message(OrderForm.photos)
+async def fallback_order_photos(message: Message):
+    await message.reply(
+        "⚠️ Пожалуйста, отправьте фото цели или нажмите кнопку «Готово» /"
+        " «Пропустить»."
+    )
+
+
+@router.message(OrderForm.receipt)
+async def fallback_order_receipt(message: Message):
+    await message.reply(
+        "⚠️ Пожалуйста, отправьте скриншот (фото) или файл квитанции об оплате."
+    )
+
+
+@router.message(SupportForm.reason)
+async def fallback_support_reason(message: Message):
+    await message.reply(
+        "⚠️ Пожалуйста, опишите вашу ситуацию текстовым сообщением."
+    )
+
+
+@router.message(SupportForm.photo)
+async def fallback_support_photo(message: Message):
+    await message.reply(
+        "⚠️ Пожалуйста, отправьте фото или нажмите кнопку «Пропустить»."
+    )
+
+
+# === WEB SERVER FOR RENDER / RAILWAY ===
 async def handle_ping(request):
-    return web.Response(text="OK")
+    return web.Response(text="Bot is running!")
 
 
 async def start_web_server():
@@ -3489,10 +5723,11 @@ async def start_web_server():
 async def main():
     global BOT_INSTANCE, HTTP_SESSION
     await init_db()
-    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    bot = Bot(token=BOT_TOKEN)
     BOT_INSTANCE = bot
+    connector = TCPConnector(limit=64, limit_per_host=20, ttl_dns_cache=300)
     HTTP_SESSION = ClientSession(
-        connector=TCPConnector(limit=64, limit_per_host=20, ttl_dns_cache=300),
+        connector=connector,
         timeout=ClientTimeout(total=2.5, connect=1.0),
     )
     dp = Dispatcher()
@@ -3500,13 +5735,13 @@ async def main():
 
     try:
         await bot.set_my_commands([
-            BotCommand(command="start", description="Меню"),
-            BotCommand(command="order", description="Новый заказ"),
-            BotCommand(command="my_orders", description="Заказы"),
+            BotCommand(command="start", description="Главное меню"),
+            BotCommand(command="order", description="Заказать услугу"),
+            BotCommand(command="my_orders", description="Мои заказы"),
             BotCommand(command="reputation", description="Гарантия"),
         ])
     except Exception as e:
-        logger.warning(f"Не удалось задать команды: {e}")
+        logger.warning(f"Не удалось установить команды: {e}")
 
     await restore_abandoned_reminders(bot)
     asyncio.create_task(warmup_banners(bot))
@@ -3517,9 +5752,10 @@ async def main():
     try:
         while True:
             try:
+                logger.info("Запуск поллинга бота...")
                 await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
             except Exception as e:
-                logger.error(f"Ошибка поллинга: {e}")
+                logger.error(f"Ошибка поллинга: {e}. Переподключение через 1 секунду...")
                 await asyncio.sleep(1)
     finally:
         if HTTP_SESSION and not HTTP_SESSION.closed:
