@@ -37,56 +37,56 @@ except ValueError:
     STARS_PAYOUT_USD_PER_STAR = 0.0171
 
 STARS_INVOICE_MAX_USD = 1500.0
-CARD_SPLIT_LIMIT_USD = 1000.0
+CARD_SPLIT_LIMIT_USD = 1200.0
 
 # Курсы валют к 1 USD по странам (настраиваются через переменные окружения при необходимости)
 COUNTRY_CURRENCY_CONFIG = {
     "Россия": {
         "code": "RUB",
         "symbol": "₽",
-        "rate": float(os.getenv("RATE_USD_RUB", "82,97")),
+        "rate": float(os.getenv("RATE_USD_RUB", "99.61")),
         "bank_example": "Тбанк",
         "req_example": "2200 7000 1234 5678 или +7 999 123-45-67",
     },
     "Украина": {
         "code": "UAH",
         "symbol": "грн",
-        "rate": float(os.getenv("RATE_USD_UAH", "45,21")),
+        "rate": float(os.getenv("RATE_USD_UAH", "41.50")),
         "bank_example": "ПриватБанк / Monobank",
         "req_example": "5168 7500 1234 5678",
     },
     "Казахстан": {
         "code": "KZT",
         "symbol": "₸",
-        "rate": float(os.getenv("RATE_USD_KZT", "470,41")),
+        "rate": float(os.getenv("RATE_USD_KZT", "495.0")),
         "bank_example": "Kaspi Bank",
         "req_example": "4400 4300 1234 5678 или +7 701 123-45-67",
     },
     "Беларусь": {
         "code": "BYN",
         "symbol": "BYN",
-        "rate": float(os.getenv("RATE_USD_BYN", "3,03")),
+        "rate": float(os.getenv("RATE_USD_BYN", "3.28")),
         "bank_example": "Беларусбанк / Альфа-Банк",
         "req_example": "4251 0000 1234 5678",
     },
     "Узбекистан": {
         "code": "UZS",
         "symbol": "сум",
-        "rate": float(os.getenv("RATE_USD_UZS", "12138,78")),
+        "rate": float(os.getenv("RATE_USD_UZS", "12850.0")),
         "bank_example": "Uzcard / Humo",
         "req_example": "8600 0000 1234 5678",
     },
     "Кыргызстан": {
         "code": "KGS",
         "symbol": "сом",
-        "rate": float(os.getenv("RATE_USD_KGS", "87,45")),
+        "rate": float(os.getenv("RATE_USD_KGS", "86.5")),
         "bank_example": "MBANK / О!Банк",
         "req_example": "4177 0000 1234 5678 или +996 555 123-456",
     },
     "Армения": {
         "code": "AMD",
         "symbol": "֏",
-        "rate": float(os.getenv("RATE_USD_AMD", "359,20")),
+        "rate": float(os.getenv("RATE_USD_AMD", "395.0")),
         "bank_example": "Ameriabank / Idram",
         "req_example": "4050 0000 1234 5678",
     },
@@ -100,14 +100,14 @@ COUNTRY_CURRENCY_CONFIG = {
     "Молдова": {
         "code": "MDL",
         "symbol": "леев",
-        "rate": float(os.getenv("RATE_USD_MDL", "18,60")),
+        "rate": float(os.getenv("RATE_USD_MDL", "18.0")),
         "bank_example": "maib / Victoriabank",
         "req_example": "4556 7300 1234 5678",
     },
     "Грузия": {
         "code": "GEL",
         "symbol": "₾",
-        "rate": float(os.getenv("RATE_USD_GEL", "2,60")),
+        "rate": float(os.getenv("RATE_USD_GEL", "2.75")),
         "bank_example": "TBC Bank / Bank of Georgia",
         "req_example": "4628 0000 1234 5678",
     },
@@ -3694,7 +3694,7 @@ async def process_staff_card_requisites(message: Message, state: FSMContext):
     if cp.get("is_split") and len(chunks) > 1:
         split_block = (
             f"\n🔀 <b>Дробление платежа: часть {active_part} из {len(chunks)}</b> "
-            f"(лимит части — до 1000$)\n"
+            f"(лимит части — до 1200$)\n"
         )
 
     client_msg = (
@@ -5015,7 +5015,7 @@ async def process_pay_card(callback: CallbackQuery, state: FSMContext):
             for i, c_usd in enumerate(chunks_usd, 1)
         )
         split_client_note = (
-            f"\n\n🔀 <b>Дробление платежа (лимит 1000$ за часть):</b>\n"
+            f"\n\n🔀 <b>Дробление платежа (лимит 1200$ за часть):</b>\n"
             f"{parts_preview}\n"
             f"Реквизиты будут выдаваться по очереди — сначала для <b>{active_part}-го дробления</b>."
         )
