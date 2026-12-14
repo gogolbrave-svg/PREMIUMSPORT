@@ -3706,15 +3706,15 @@ async def process_staff_card_requisites(message: Message, state: FSMContext):
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="📎 Прикрепить чек",
+                    text="✅ Прикрепить чек",
                     callback_data="ask_for_receipt",
                     style="danger",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="⬅️ Назад",
-                    callback_data="go_to_payment",
+                    text="💬 Написать менеджеру",
+                    callback_data="client_reply_manager",
                     style="primary",
                 )
             ],
