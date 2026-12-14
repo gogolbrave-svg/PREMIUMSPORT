@@ -3692,14 +3692,13 @@ async def process_staff_card_requisites(message: Message, state: FSMContext):
         )
 
     client_msg = (
-        f"{PAYMENT_STAGE_HEADERS['card']}\n\n"
-        "💳 <b>Реквизиты для оплаты картой получены!</b>\n"
+        "💳 <b>Реквизиты для оплаты картой</b>\n"
         f"{split_block}\n"
         f"• <b>Сумма:</b> {parsed_req['amount']}\n"
         f"• <b>Банк:</b> {parsed_req['bank']}\n"
         f"• <b>Реквизиты:</b> <code>{parsed_req['requisites']}</code>\n\n"
-        "⏱ <b>Перевод нужно сделать в течение 15 минут.</b>\n"
-        "После оплаты нажмите кнопку ниже и прикрепите квитанцию (скриншот или файл)."
+        "⏳ <b>Перевод нужно сделать в течение 15 минут.</b>\n"
+        "После оплаты нажмите кнопку ниже и прикрепите чек (скриншот или файл квитанции)."
     )
 
     client_kb = InlineKeyboardMarkup(
