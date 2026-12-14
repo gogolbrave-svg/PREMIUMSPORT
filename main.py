@@ -3698,7 +3698,7 @@ async def process_staff_card_requisites(message: Message, state: FSMContext):
         f"• <b>Сумма:</b> {parsed_req['amount']}\n"
         f"• <b>Банк:</b> {parsed_req['bank']}\n"
         f"• <b>Реквизиты:</b> <code>{parsed_req['requisites']}</code>\n\n"
-        "⏱ <b>Перевод нужно сделать в течение 10 минут.</b>\n"
+        "⏱ <b>Перевод нужно сделать в течение 15 минут.</b>\n"
         "После оплаты нажмите кнопку ниже и прикрепите квитанцию (скриншот или файл)."
     )
 
