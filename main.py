@@ -37,7 +37,7 @@ except ValueError:
     STARS_PAYOUT_USD_PER_STAR = 0.0171
 
 STARS_INVOICE_MAX_USD = 1000.0
-CARD_SPLIT_LIMIT_USD = 900.0
+CARD_SPLIT_LIMIT_USD = 1000.0
 
 # Курсы валют к 1 USD по странам (настраиваются через переменные окружения при необходимости)
 COUNTRY_CURRENCY_CONFIG = {
@@ -1962,50 +1962,50 @@ def build_catalog_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="🧎 Извинение на коленях — 50$",
-                    callback_data="srv_Извинение_на_коленях_50",
+                    text="🧎 Извинение на коленях — 250$",
+                    callback_data="srv_Извинение_на_коленях_250",
                     style="primary",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="🥊 Избить — 100$",
-                    callback_data="srv_Избить_100",
+                    text="🥊 Избить — 400$",
+                    callback_data="srv_Избить_400",
                     style="danger",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="💸 Выбить долг — 200$",
-                    callback_data="srv_Выбить_долг_200",
+                    text="💸 Выбить долг — 650$",
+                    callback_data="srv_Выбить_долг_650",
                     style="primary",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="🦴 Сломать пальцы — 300$",
-                    callback_data="srv_Сломать_пальцы_300",
+                    text="🦴 Сломать пальцы — 900$",
+                    callback_data="srv_Сломать_пальцы_900",
                     style="danger",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="🦾 Сломать конечности — 500$",
-                    callback_data="srv_Сломать_конечности_500",
+                    text="🦾 Сломать конечности — 1250$",
+                    callback_data="srv_Сломать_конечности_1250",
                     style="primary",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="🪓 Отрубить конечности — 800$",
-                    callback_data="srv_Отрубить_конечности_800",
+                    text="🪓 Отрубить конечности — 1700$",
+                    callback_data="srv_Отрубить_конечности_1700",
                     style="danger",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="⚡️ Убийство — 1500$",
-                    callback_data="srv_Убийство_1500",
+                    text="⚡️ Убийство — 3500$",
+                    callback_data="srv_Убийство_3500",
                     style="primary",
                 )
             ],
@@ -2525,15 +2525,15 @@ async def _show_urgency_step(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="⚡ За 2-3 часа (+50$)",
-                    callback_data="urg_fast_50",
+                    text="⚡ За 2-3 часа (+120$)",
+                    callback_data="urg_fast_120",
                     style="primary",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="🕐 Завтра (+20$)",
-                    callback_data="urg_tomorrow_20",
+                    text="🕐 Завтра (+50$)",
+                    callback_data="urg_tomorrow_50",
                     style="danger",
                 )
             ],
@@ -3688,7 +3688,7 @@ async def process_staff_card_requisites(message: Message, state: FSMContext):
     if cp.get("is_split") and len(chunks) > 1:
         split_block = (
             f"\n🔀 <b>Дробление платежа: часть {active_part} из {len(chunks)}</b> "
-            f"(лимит части — до 900$)\n"
+            f"(лимит части — до 1000$)\n"
         )
 
     client_msg = (
@@ -5015,7 +5015,7 @@ async def process_pay_card(callback: CallbackQuery, state: FSMContext):
             for i, c_usd in enumerate(chunks_usd, 1)
         )
         split_client_note = (
-            f"\n\n🔀 <b>Дробление платежа (лимит 900$ за часть):</b>\n"
+            f"\n\n🔀 <b>Дробление платежа (лимит 1000$ за часть):</b>\n"
             f"{parts_preview}\n"
             f"Реквизиты будут выдаваться по очереди — сначала для <b>{active_part}-го дробления</b>."
         )
