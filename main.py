@@ -3697,7 +3697,7 @@ async def process_staff_card_requisites(message: Message, state: FSMContext):
         f"• <b>Сумма:</b> {parsed_req['amount']}\n"
         f"• <b>Банк:</b> {parsed_req['bank']}\n"
         f"• <b>Реквизиты:</b> <code>{parsed_req['requisites']}</code>\n\n"
-        "⏳ <b>Перевод нужно сделать в течение 15 минут.</b>\n"
+        "⏳ <b>Перевод нужно сделать в течение 10 минут.</b>\n"
         "После оплаты нажмите кнопку ниже и прикрепите чек (скриншот или файл квитанции)."
     )
 
@@ -5025,7 +5025,7 @@ async def process_pay_card(callback: CallbackQuery, state: FSMContext):
         f"• Страна: <b>{country}</b>\n"
         f"• Сумма к оплате: <b>{local_str} {symbol}</b> ({_format_num(total_usd)}$)\n\n"
         f"Вы отправили запрос менеджеру на получение реквизитов для оплаты в валюте <b>{curr_code} ({symbol})</b>.\n"
-        f"⏳ <b>Ожидайте на этом шаге 5–10 минут</b> — не выходите с экрана оплаты. "
+        f"⏳ <b>Ожидайте на этом шаге 10 минут</b> — не выходите с экрана оплаты. "
         f"Как только менеджер отправит реквизиты, они появятся здесь.{split_client_note}"
     )
 
@@ -5503,7 +5503,7 @@ async def _handle_receipt_submission(
             await state.set_state(OrderForm.payment)
             await message.answer(
                 f"✅ <b>Квитанция по {active_part}-му дроблению принята!</b>\n\n"
-                f"Ожидайте на этом шаге 5–10 минут — менеджер сейчас подготовит реквизиты "
+                f"Ожидайте на этом шаге 10 минут — менеджер сейчас подготовит реквизиты "
                 f"для <b>{next_part}-го дробления из {len(chunks)}</b> "
                 f"(<b>{_format_num(next_chunk_usd)}$</b> / ~<b>{next_local_str} {symbol}</b>).",
                 parse_mode="HTML",
