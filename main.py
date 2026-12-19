@@ -892,12 +892,12 @@ def _build_client_send_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="💬 Ответить менеджеру",
+                    text="💬 Ответить",
                     callback_data="client_reply_manager",
                     style="primary",
                 ),
                 InlineKeyboardButton(
-                    text="🔒 Закрыть обращение",
+                    text="🔒 Закрыть",
                     callback_data="client_close_dialog",
                     style="danger",
                 ),
