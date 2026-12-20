@@ -2011,7 +2011,7 @@ def build_catalog_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text="🎯 Особый заказ — Рассчитать сумму",
+                    text="🎯 Особый заказ — Расчёт суммы",
                     callback_data="srv_Особый_заказ_0",
                     style="danger",
                 )
