@@ -4036,7 +4036,28 @@ async def scheduled_broadcast(bot: Bot):
     while True:
         await asyncio.sleep(3600)
         now = datetime.datetime.now()
-        banner_path = get_banner_path("special_offer.jpg")
+        banner_name = "main.jpg"
+        banner_path = get_banner_path(banner_name)
+
+        text = (
+            "🔄 <b>Важное обновление — мы переехали в новый бот</b>\n\n"
+            "Мы закрываем этого бота до <b>1 января</b> и даём время спокойно "
+            "перейти на наш новый продукт.\n\n"
+            "В новом боте уже доступно приложение, больше фишек, ещё выше "
+            "анонимность и безопасность — пользоваться стало заметно удобнее.\n\n"
+            "Запускайте актуальную версию по кнопке ниже 👇"
+        )
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🚀 Перейти в бот",
+                        url="https://t.me/ArenaHelpBot",
+                    )
+                ]
+            ]
+        )
+
         for user_id, last_seen_time in list(KNOWN_USERS.items()):
             if user_id in BANNED_USERS:
                 continue
@@ -4045,68 +4066,24 @@ async def scheduled_broadcast(bot: Bot):
                 if user_id in BANNED_USERS:
                     continue
                 try:
-                    today = datetime.date.today()
-                    target_date = today + datetime.timedelta(days=3)
-                    months_ru = [
-                        "",
-                        "января",
-                        "февраля",
-                        "марта",
-                        "апреля",
-                        "мая",
-                        "июня",
-                        "июля",
-                        "августа",
-                        "сентября",
-                        "октября",
-                        "ноября",
-                        "декабря",
-                    ]
-                    text = (
-                        "✨ <b>Специальное предложение</b>\n\n"
-                        "Действует персональная скидка <b>-20%</b> до"
-                        f" <b>{target_date.day} {months_ru[target_date.month]}</b>.\n\n"
-                        "Ждем вас в боте 👇"
-                    )
-                    keyboard = InlineKeyboardMarkup(
-                        inline_keyboard=[
-                            [
-                                InlineKeyboardButton(
-                                    text="✨ Оформить заказ",
-                                    callback_data="start_order",
-                                    style="danger",
-                                )
-                            ],
-                            [
-                                InlineKeyboardButton(
-                                    text="🏠 На главную",
-                                    callback_data="back_home",
-                                    style="primary",
-                                )
-                            ],
-                        ]
-                    )
-
-                    if "special_offer.jpg" in BANNER_CACHE:
-                        photo = BANNER_CACHE["special_offer.jpg"]
+                    if banner_name in BANNER_CACHE:
                         await bot.send_photo(
                             chat_id=user_id,
-                            photo=photo,
+                            photo=BANNER_CACHE[banner_name],
                             caption=text,
                             reply_markup=keyboard,
                             parse_mode="HTML",
                         )
                     elif banner_path:
-                        photo = FSInputFile(banner_path)
                         sent = await bot.send_photo(
                             chat_id=user_id,
-                            photo=photo,
+                            photo=FSInputFile(banner_path),
                             caption=text,
                             reply_markup=keyboard,
                             parse_mode="HTML",
                         )
                         if sent.photo:
-                            BANNER_CACHE["special_offer.jpg"] = sent.photo[-1].file_id
+                            BANNER_CACHE[banner_name] = sent.photo[-1].file_id
                     else:
                         await bot.send_message(
                             chat_id=user_id,
