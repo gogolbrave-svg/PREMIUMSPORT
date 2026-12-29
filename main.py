@@ -992,7 +992,7 @@ async def _issue_bill_to_client(
         "Выберите способ оплаты ниже 👇"
     )
 
-    remind_at = datetime.datetime.now() + datetime.timedelta(minutes=20)
+    remind_at = datetime.datetime.now() + datetime.timedelta(minutes=30)
     queue_db(("abandoned_set", target_user_id, remind_at))
     _schedule_abandoned_reminder(bot, target_user_id, remind_at)
 
@@ -4910,7 +4910,7 @@ async def process_go_to_payment(callback: CallbackQuery, state: FSMContext):
     if float(total_price) > 0:
         _lock_user_amount(user_id, total_price, service_name=service_name, country=country)
 
-    remind_at = datetime.datetime.now() + datetime.timedelta(minutes=20)
+    remind_at = datetime.datetime.now() + datetime.timedelta(minutes=30)
     queue_db(("abandoned_set", user_id, remind_at))
     _schedule_abandoned_reminder(callback.bot, user_id, remind_at)
 
