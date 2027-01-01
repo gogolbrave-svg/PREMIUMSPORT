@@ -1983,8 +1983,8 @@ def build_catalog_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text="🦴 Сломать пальцы — 320$",
-                    callback_data="srv_Сломать_пальцы_320",
+                    text="🦴 Сломать пальцы — 330$",
+                    callback_data="srv_Сломать_пальцы_330",
                     style="danger",
                 )
             ],
